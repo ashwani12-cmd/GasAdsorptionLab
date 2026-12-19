@@ -65,12 +65,30 @@ class QEInput:
             lines.append(f"  vdw_corr = '{qe['vdw_corr']}'")
         if qe.get("nspin") is not None:
             lines.append(f"  nspin = {qe['nspin']}")
+        if qe.get("starting_magnetization") and self.atoms is not None:
+            species = sorted(set(self.atoms.get_chemical_symbols()))
+            for position, symbol in enumerate(species, start=1):
+                if symbol in qe["starting_magnetization"]:
+                    lines.append(f"  starting_magnetization({position}) = {qe['starting_magnetization'][symbol]}")
+        if qe.get("tot_charge") is not None:
+            lines.append(f"  tot_charge = {qe['tot_charge']}")
         lines.extend(["/", ""])
         return "\n".join(lines)
 
     def _electrons_block(self) -> str:
         qe = self._data()["qe"]
         return "\n".join(["&ELECTRONS", f"  conv_thr = {qe['conv_thr']}", f"  electron_maxstep = {qe.get('electron_maxstep', 200)}", f"  mixing_beta = {qe.get('mixing_beta', 0.3)}", "/", ""])
+
+    def _ions_cell_blocks(self) -> str:
+        calculation = self._data()["qe"].get("calculation", "scf")
+        if not isinstance(calculation, str):
+            return ""
+        blocks = ""
+        if calculation in {"relax", "vc-relax", "md", "vc-md"}:
+            blocks += "&IONS\n/\n"
+        if calculation in {"vc-relax", "vc-md"}:
+            blocks += "&CELL\n/\n"
+        return blocks
 
     def _atomic_species_block(self) -> str:
         if self.atoms is None:
@@ -102,7 +120,7 @@ class QEInput:
         return f"K_POINTS (automatic)\n  {' '.join(str(value) for value in mesh)}  0 0 0\n"
 
     def render(self) -> str:
-        return "\n".join([self._control_block(), self._system_block(), self._electrons_block(), self._atomic_species_block(), self._atomic_positions_block(), self._cell_parameters_block(), self._k_points_block()])
+        return "\n".join([self._control_block(), self._system_block(), self._electrons_block(), self._ions_cell_blocks(), self._atomic_species_block(), self._atomic_positions_block(), self._cell_parameters_block(), self._k_points_block()])
 
     def write(self, filename: str | Path) -> Path:
         path = Path(filename)

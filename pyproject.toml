@@ -40,6 +40,8 @@ dependencies = [
 symmetry = ["spglib"]
 materials-project = ["mp-api", "pymatgen"]
 full = ["spglib", "mp-api", "pymatgen"]
+agent = ["anthropic"]
+mlip = ["mace-torch"]
 
 [project.scripts]
 gal = "gal.cli:main"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 from ase import Atoms
@@ -27,6 +28,8 @@ class QEInputBuilder:
         degauss: float = 0.01,
         vdw_corr: str | None = "grimme-d3",
         nspin: int = 1,
+        starting_magnetization: dict[str, float] | None = None,
+        tot_charge: float | None = None,
     ) -> None:
         self.pseudo_dir = pseudo_dir
         self.ecutwfc = ecutwfc
@@ -40,6 +43,10 @@ class QEInputBuilder:
         self.degauss = degauss
         self.vdw_corr = vdw_corr
         self.nspin = nspin
+        self.starting_magnetization = dict(starting_magnetization or {})
+        self.tot_charge = tot_charge
+        if self.nspin == 2 and not self.starting_magnetization:
+            warnings.warn("nspin=2 without starting_magnetization: pw.x will stop unless you set it, e.g. {'Ni': 0.5}", stacklevel=2)
 
     def configuration(self, atoms: Atoms, prefix: str, calculation: str = "scf") -> dict[str, Any]:
         """Return the canonical configuration dictionary for an input deck."""
@@ -57,6 +64,11 @@ class QEInputBuilder:
         }
         if self.vdw_corr is not None:
             qe["vdw_corr"] = self.vdw_corr
+        if self.nspin == 2:
+            present = set(atoms.get_chemical_symbols())
+            qe["starting_magnetization"] = {k: v for k, v in self.starting_magnetization.items() if k in present}
+        if self.tot_charge is not None:
+            qe["tot_charge"] = self.tot_charge
         return {
             "qe": qe,
             "kpoints": {"scf": list(self.kpts)},

@@ -6,6 +6,21 @@ All notable changes to GasAdsorptionLab are documented here.
 
 ### Added
 
+- `gal.catalysis`: zeolite and MOF frameworks (IZA codes, local files, MOF
+  CIF URLs, Materials Project), symmetry-unique T sites, Löwenstein-compliant
+  Al substitution, Ni²⁺ (Al pair) and [NiOH]⁺ (single Al) exchange sites,
+  η² ethylene placement, physics checks (clashes, charge balance, Ni
+  anchoring, adsorbate binding) and MACE-MP-0 pre-screening with a
+  two-model uncertainty check.
+- `gal.agent` and `gal agent`: an AI agent (Claude tool calling) that runs
+  the screening workflow, a fixed no-LLM baseline (`--fixed`), a
+  provenance log of every step, and human approval before DFT jobs are
+  written.  See `docs/agent.md`.
+- `QEInputBuilder` accepts `starting_magnetization` and `tot_charge`;
+  `pw.in` now includes `&IONS` for relax/md and `&CELL` for vc-relax/vc-md.
+- Optional extras: `pip install 'gasadsorptionlab[agent]'` (anthropic) and
+  `'gasadsorptionlab[mlip]'` (mace-torch).
+
 - `QEInputBuilder` now defaults to Grimme-D3 van der Waals dispersion
   (`vdw_corr='grimme-d3'`), Marzari-Vanderbilt smearing (`smearing='mv'`,
   `degauss=0.01`), and `nspin=1`, so generated `pw.in` decks are physically

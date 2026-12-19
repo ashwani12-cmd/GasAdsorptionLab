@@ -9,6 +9,7 @@ Quantum ESPRESSO input generation, and calculation campaigns using ASE.
 - [Campaign tutorial](campaign.md)
 - [Quantum ESPRESSO tutorial](qe.md)
 - [Results analysis](results.md)
+- [Catalysis agent: Ni sites in zeolites and MOFs](agent.md)
 - [API reference](api.md)
 - [Example gallery](examples.md)
 - [Release checklist](release-checklist.md)
