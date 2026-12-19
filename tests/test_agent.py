@@ -90,7 +90,9 @@ def test_declined_approval_writes_nothing(tmp_path):
 def test_fixed_workflow_with_mace(tmp_path):
     pytest.importorskip("mace")
     session = Session(tmp_path / "run")
-    report = run_fixed_workflow(session, path=CHA, species=("Ni",), max_candidates=2, relax_steps=20,
+    # Ni2+ and [NiOH]+ give different atom counts: a regression check for
+    # results leaking between structures through the shared MACE calculator.
+    report = run_fixed_workflow(session, path=CHA, species=("Ni", "NiOH"), max_candidates=1, relax_steps=10,
                                 approve=lambda r: True)
     assert report["ranking"]
     assert report["jobs"]["written"]

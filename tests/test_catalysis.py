@@ -94,3 +94,23 @@ def test_qe_spin_and_ions_blocks(cha):
     assert f"starting_magnetization({species.index('Ni') + 1}) = 0.5" in text
     assert "&IONS" in text
     assert "nspin = 2" in text
+
+
+def test_relaxed_structures_keep_their_own_results(tmp_path):
+    """A shared calculator must not leak one structure's forces into another's file."""
+    from ase import Atoms
+    from ase.calculators.lj import LennardJones
+    from ase.io import write
+
+    from gal.catalysis.mlip import relax
+
+    calc = LennardJones(sigma=3.4, epsilon=0.01, rc=8.0)
+    small = Atoms("Ar2", positions=[[0, 0, 0], [3.9, 0, 0]], cell=[20, 20, 20], pbc=True)
+    large = Atoms("Ar3", positions=[[0, 0, 0], [3.9, 0, 0], [0, 3.9, 0]], cell=[20, 20, 20], pbc=True)
+    first, e1, _, _ = relax(small, calc, steps=3)
+    relax(large, calc, steps=3)  # the shared calculator now holds 3-atom results
+    write(tmp_path / "first.extxyz", first)
+    back = read(tmp_path / "first.extxyz")
+    assert len(back) == 2
+    assert back.get_forces().shape == (2, 3)
+    assert back.get_potential_energy() == pytest.approx(e1)

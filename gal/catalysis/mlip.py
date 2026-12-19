@@ -48,7 +48,13 @@ class ScreenResult:
 
 
 def relax(atoms: Atoms, calculator, fmax: float = 0.1, steps: int = 150, fix_framework: bool = False) -> tuple[Atoms, float, int, bool]:
-    """Relax positions with BFGS; returns (relaxed atoms, energy, steps used, converged)."""
+    """Relax positions with BFGS; returns (relaxed atoms, energy, steps used, converged).
+
+    The returned atoms carry their own energy and forces (a
+    ``SinglePointCalculator``), not the shared, cached MACE calculator, whose
+    results change with every later structure it evaluates.
+    """
+    from ase.calculators.singlepoint import SinglePointCalculator
     from ase.constraints import FixAtoms
     from ase.optimize import BFGS
 
@@ -58,7 +64,12 @@ def relax(atoms: Atoms, calculator, fmax: float = 0.1, steps: int = 150, fix_fra
     work.calc = calculator
     optimizer = BFGS(work, logfile=None)
     converged = bool(optimizer.run(fmax=fmax, steps=steps))
-    return work, float(work.get_potential_energy()), int(optimizer.nsteps), converged
+    energy = float(work.get_potential_energy())
+    forces = work.get_forces(apply_constraint=False).copy()
+    relaxed = work.copy()
+    relaxed.set_constraint()
+    relaxed.calc = SinglePointCalculator(relaxed, energy=energy, forces=forces)
+    return relaxed, energy, int(optimizer.nsteps), converged
 
 
 def screen(structures: dict[str, Atoms], model: str = "medium", committee_model: str | None = "small",
