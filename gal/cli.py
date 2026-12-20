@@ -60,7 +60,19 @@ def main(argv: list[str] | None = None) -> int:
     agent_parser.add_argument("--compensation", choices=["hydroxyl", "none"], default="hydroxyl",
                               help="oxides: balance the Ni charge with surface OH (default) or leave a bare adatom")
     agent_parser.add_argument("--out", default="agent_run")
-    agent_parser.add_argument("--model", default=None, help="Claude model id (default: $GAL_AGENT_MODEL or claude-sonnet-5-5)")
+    agent_parser.add_argument("--model", default=None,
+                              help="model id: Claude (default $GAL_AGENT_MODEL or claude-sonnet-5-5), or with --local/"
+                                   "--base-url the local model name (default $GAL_LOCAL_MODEL or hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M)")
+    agent_parser.add_argument("--local", action="store_true",
+                              help="use a free open-weights Hugging Face LLM served locally by Ollama (http://localhost:11434/v1) "
+                                   "instead of Claude; no API key needed")
+    agent_parser.add_argument("--base-url", default=None,
+                              help="any OpenAI-compatible server with tool calling (llama.cpp, vLLM, LM Studio), "
+                                   "e.g. http://localhost:8080/v1 (llama.cpp) or https://router.huggingface.co/v1 "
+                                   "(Hugging Face, token in $HF_TOKEN); implies --local")
+    agent_parser.add_argument("--think", action="store_true",
+                              help="local LLM only: let Qwen3-style models write their long reasoning block "
+                                   "(slower; off by default)")
     agent_parser.add_argument("--fixed", action="store_true", help="run the fixed pipeline without an LLM")
     agent_parser.add_argument("--no-mace", action="store_true", help="skip MACE-MP-0 pre-screening (fixed pipeline only)")
     agent_parser.add_argument("--max-candidates", type=int, default=3)
@@ -169,7 +181,15 @@ def _run_agent(args) -> int:
             where += f"; balance the Ni charge with compensation '{args.compensation}'"
         goal = (f"{args.goal}\nStart from {where}. Build at most {args.max_candidates} candidates per site model. "
                 f"Write DFT inputs for: {', '.join(codes)}.")
-        agent = CatalysisAgent(session, toolbox=toolbox, model=args.model or DEFAULT_MODEL)
+        if args.local or args.base_url:
+            from .agent.local_llm import DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_URL, OpenAICompatibleClient
+
+            client = OpenAICompatibleClient(base_url=args.base_url or DEFAULT_LOCAL_URL, thinking=args.think)
+            model = args.model or DEFAULT_LOCAL_MODEL
+            print(f"Agent LLM: {model} at {client.base_url}", flush=True)
+            agent = CatalysisAgent(session, toolbox=toolbox, client=client, model=model)
+        else:
+            agent = CatalysisAgent(session, toolbox=toolbox, model=args.model or DEFAULT_MODEL)
         print(agent.run(goal))
     print(f"\nRun folder: {session.out_dir} (provenance.jsonl, summary.json, structures/, qe_jobs/)")
     return 0

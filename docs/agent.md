@@ -16,8 +16,9 @@ nodes.
 
 There are two ways to run it:
 
-- **Agent mode.** Claude (Anthropic API, tool calling) decides which tool to
-  call next, reads each result, and recovers from tool errors.
+- **Agent mode.** An LLM decides which tool to call next, reads each result,
+  and recovers from tool errors: Claude (Anthropic API), or a free
+  open-weights model on your own machine with `--local` (see below).
 - **Fixed mode (`--fixed`).** The same tools run in a fixed order with no LLM.
   This is the baseline to compare the agent against.
 
@@ -95,6 +96,46 @@ press Enter while it is working.
 
 During MACE pre-screening each structure prints a progress line, e.g.
 `MACE 2/4: CeO2_111_0_Ni_1_C2H4_0 converged in 64 steps, 185.3 s`.
+
+## Free Hugging Face LLM instead of Claude
+
+Agent mode can run on a free, open-weights model downloaded from Hugging
+Face and run on your own computer: no API key, nothing sent off the machine.
+Any server with an OpenAI-compatible `/v1/chat/completions` endpoint and tool
+calling works; no extra Python packages are needed.
+
+Default model: Qwen3.5 9B (open weights, strong at tool calling for its size)
+as a 4-bit GGUF from Hugging Face, `unsloth/Qwen3.5-9B-GGUF` (Q4_K_M, about
+5.7 GB). With a 16-24 GB GPU or 32 GB+ of RAM, `unsloth/Qwen3.5-35B-A3B-GGUF`
+is more reliable and still fast (mixture of experts, ~3B active parameters).
+
+**Ollama** (https://ollama.com) pulls GGUF files straight from Hugging Face:
+
+```bash
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve      # terminal 1; tool results need a long context
+ollama pull hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M
+gal agent --oxide CeO2 --local --model hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M --out runs/ceo2_local
+```
+
+**llama.cpp** (https://github.com/ggml-org/llama.cpp) does the same with
+`-hf`; `--jinja` turns on tool calling:
+
+```bash
+llama-server -hf unsloth/Qwen3.5-9B-GGUF:Q4_K_M --jinja -c 32768 --port 8080
+gal agent --oxide CeO2 --base-url http://localhost:8080/v1 --model qwen3.5 --out runs/ceo2_llamacpp
+```
+
+**Hugging Face hosted (not free):** `--base-url https://router.huggingface.co/v1`
+with `HF_TOKEN` set and a Hub model id as `--model` also works, but Inference
+Providers give free accounts no monthly credits (PRO: $2/month), so a local
+model is the free route.
+
+Defaults can be set with `GAL_LOCAL_MODEL`, `GAL_LLM_BASE_URL` and
+`GAL_LLM_API_KEY`. Qwen3.5's long "thinking" block is switched off by default
+(`--think` turns it on). Small models make more mistakes than Claude: a
+malformed or wrong tool call comes back to the model as an error so it can
+retry, and the physics checks and human approval still gate every DFT job.
+Compare a local run against `--fixed` (same tools, no LLM) before trusting it.
 
 ## What each step does
 

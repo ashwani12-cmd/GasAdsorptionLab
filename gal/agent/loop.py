@@ -2,7 +2,9 @@
 
 Hosts: all-silica zeolite frameworks and oxide slabs (see ``gal.catalysis.oxides``).
 
-:class:`CatalysisAgent` runs a tool-use loop with the Anthropic API.  The model
+:class:`CatalysisAgent` runs a tool-use loop with the Anthropic API, or with a
+local open-weights model through :class:`gal.agent.local_llm.OpenAICompatibleClient`
+(Ollama, llama.cpp, vLLM; pass it as ``client``).  The model
 chooses the next tool from the previous result; every call is logged to the
 run's ``provenance.jsonl``; tool errors go back to the model so it can
 recover; writing DFT jobs needs human approval.

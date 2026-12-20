@@ -45,6 +45,12 @@ All notable changes to GasAdsorptionLab are documented here.
 - `report.md` and `ranking.png` in every run folder.
 - Adsorption energies, DFT import, VASP inputs and the report are merged from
   the zeoagent prototype.
+- Agent mode can run on a free open-weights LLM from Hugging Face, served
+  locally: `gal agent ... --local` (Ollama, default model
+  `hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M`; `--think` keeps Qwen's reasoning) or
+  `--base-url URL` for any OpenAI-compatible server with tool calling
+  (llama.cpp, vLLM, LM Studio).  `gal.agent.OpenAICompatibleClient`, standard
+  library only; malformed tool calls go back to the model as errors.
 - `write_qe_jobs` writes the references a binding energy needs: a bare-site
   job per complex (adsorbate removed) and one gas-molecule job; turn off with
   `references=false`.
