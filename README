@@ -16,7 +16,7 @@ Features
 ✔ QE input generation
 ✔ Symmetry reduction
 ✔ Automatic gas placement
-✔ Ni²⁺ / [NiOH]⁺ exchange sites in zeolites and MOFs
+✔ Ni²⁺ / [NiOH]⁺ sites in zeolites and on oxide surfaces (MgO, NiO, CeO₂, ZrO₂, TiO₂, Al₂O₃)
 ✔ MACE-MP-0 pre-screening with an uncertainty check
 ✔ AI agent (Claude tool calling) that runs the screening workflow
 
@@ -137,23 +137,28 @@ example `supercell=(4, 4, 1)`. Before writing QE jobs it prints total,
 periodic-coordinate unique, and removed-duplicate site counts. The generated
 `summary.csv` records a stable `UniqueSiteID` for every retained site.
 
-Catalysis agent (zeolites and MOFs)
------------------------------------
+Catalysis agent (zeolites and oxide surfaces)
+---------------------------------------------
 
-`gal agent` screens Ni²⁺ and [NiOH]⁺ exchange sites in zeolites and MOFs for
-ethylene adsorption and writes the DFT jobs worth running.  An AI agent
-(Claude, via tool calling) chooses each step: it loads the framework,
-places Al following Löwenstein's rule and the Ni cation, adds ethylene,
-runs physics checks, pre-screens with MACE-MP-0, and writes spin-polarised
-Quantum ESPRESSO inputs only for structures that pass the checks and only
-after human approval.  `--fixed` runs the same tools in a fixed order with
-no LLM, as a baseline.  Every step is logged to `provenance.jsonl`.
+`gal agent` screens single Ni²⁺ and [NiOH]⁺ sites for ethylene adsorption and
+writes the DFT jobs worth running, on two kinds of host: zeolites (Ni placed
+by Löwenstein-compliant Al substitution) and oxide slabs (Ni grafted on surface
+O, balanced by surface OH).  An AI agent (Claude, via tool calling) chooses each
+step: it builds the host, places the Ni, adds ethylene, runs physics checks,
+pre-screens with MACE-MP-0, and writes spin-polarised Quantum ESPRESSO inputs
+only for structures that pass the checks and only after human approval.  Oxide
+jobs get DFT+U, antiferromagnetic species for NiO, a slab k-mesh, dipole
+correction and fixed bottom layers.  `--fixed` runs the same tools in a fixed
+order with no LLM, as a baseline.  Every step is logged to `provenance.jsonl`.
 
 ```bash
-gal agent --framework CHA --fixed --out runs/cha_fixed   # no LLM
-gal agent --framework CHA --out runs/cha_agent           # needs ANTHROPIC_API_KEY
+gal agent --framework CHA --fixed --out runs/cha_fixed   # zeolite, no LLM
+gal agent --oxide CeO2 --fixed --out runs/ceo2           # oxide surface, no LLM
+gal agent --oxide CeO2 --out runs/ceo2_agent             # needs ANTHROPIC_API_KEY
+gal agent --from-run runs/ceo2 --yes                     # write jobs later, no MACE rerun
 ```
 
+MOFs can be loaded as structures, but Ni sites on MOF nodes are not built yet.
 See [docs/agent.md](docs/agent.md) for options, checks and the run-folder layout.
 
 Documentation and release metadata

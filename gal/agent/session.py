@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.io import write
+from ase.io import read, write
 
 
 def structure_hash(atoms: Atoms) -> str:
@@ -57,6 +57,7 @@ class Record:
             "natoms": len(self.atoms),
             "checks_passed": None if check is None else check["passed"],
             "mace": self.screen,
+            "info": self.info,
         }
 
 
@@ -70,6 +71,26 @@ class Session:
         self.actor = actor
         self._counter: dict[str, int] = {}
         self.log("session_start", {"python": platform.python_version(), "packages": _versions()})
+
+    @classmethod
+    def load(cls, out_dir: str | Path, actor: str = "script") -> "Session":
+        """Reopen a finished run from its ``summary.json`` and ``structures/`` (new events are appended)."""
+        out_dir = Path(out_dir)
+        summary_path = out_dir / "summary.json"
+        if not summary_path.exists():
+            raise FileNotFoundError(f"{summary_path} not found; is {out_dir} a run folder?")
+        session = cls(out_dir, actor=actor)
+        for entry in json.loads(summary_path.read_text()):
+            sid = entry["id"]
+            atoms = read(out_dir / "structures" / f"{sid}.extxyz")
+            record = Record(sid, atoms, entry["kind"], entry.get("parent"), entry.get("info") or {})
+            record.screen = entry.get("mace")
+            session.records[sid] = record
+            stem, _, number = sid.rpartition("_")
+            if number.isdigit():
+                session._counter[stem] = max(session._counter.get(stem, 0), int(number) + 1)
+        session.log("session_loaded", {"from": str(out_dir), "n_structures": len(session.records)})
+        return session
 
     # -- structures -------------------------------------------------------
     def new_id(self, stem: str) -> str:

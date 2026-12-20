@@ -46,11 +46,17 @@ def main(argv: list[str] | None = None) -> int:
     analyze_parser.add_argument("directory")
     analyze_parser.add_argument("--clean-surface-energy", type=float)
     analyze_parser.add_argument("--gas-phase-energy", type=float)
-    agent_parser = subparsers.add_parser("agent", help="screen Ni sites in a zeolite/MOF with the AI agent (or the fixed workflow)")
-    agent_parser.add_argument("goal", nargs="?", default="Screen Ni2+ and [NiOH]+ exchange sites for ethylene adsorption and propose the DFT jobs worth running.")
+    agent_parser = subparsers.add_parser("agent", help="screen Ni sites in a zeolite or on an oxide surface with the AI agent (or the fixed workflow)")
+    agent_parser.add_argument("goal", nargs="?", default="Screen Ni2+ and [NiOH]+ sites for ethylene adsorption and propose the DFT jobs worth running.")
     source = agent_parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--framework", help="IZA code, e.g. CHA")
-    source.add_argument("--structure", help="local CIF/POSCAR of a framework or MOF")
+    source.add_argument("--framework", help="IZA zeolite code, e.g. CHA")
+    source.add_argument("--structure", help="local CIF/POSCAR of a zeolite framework")
+    source.add_argument("--oxide", help="built-in oxide slab: MgO, NiO, CeO2, ZrO2, TiO2, Al2O3")
+    source.add_argument("--oxide-bulk", help="bulk oxide CIF/POSCAR to cut a slab from (needs --miller)")
+    source.add_argument("--from-run", help="write DFT jobs for a finished run folder without redoing MACE")
+    agent_parser.add_argument("--miller", help="surface plane for the oxide slab, e.g. 1,1,1")
+    agent_parser.add_argument("--compensation", choices=["hydroxyl", "none"], default="hydroxyl",
+                              help="oxides: balance the Ni charge with surface OH (default) or leave a bare adatom")
     agent_parser.add_argument("--out", default="agent_run")
     agent_parser.add_argument("--model", default=None, help="Claude model id (default: $GAL_AGENT_MODEL or claude-sonnet-5-5)")
     agent_parser.add_argument("--fixed", action="store_true", help="run the fixed pipeline without an LLM")
@@ -84,22 +90,52 @@ def _console_approve(request: str) -> bool:
     return answer in {"y", "yes"}
 
 
+def _print_progress(event: dict) -> None:
+    if event["event"] == "start":
+        print(f"MACE {event['index']}/{event['total']}: relaxing {event['structure_id']} ({event['natoms']} atoms) ...",
+              flush=True)
+    else:
+        state = "converged" if event["converged"] else "NOT converged"
+        print(f"MACE {event['index']}/{event['total']}: {event['structure_id']} {state} in {event['steps']} steps, "
+              f"{event['seconds']} s", flush=True)
+
+
 def _run_agent(args) -> int:
     import json
 
-    from .agent import CatalysisAgent, Session, Toolbox, run_fixed_workflow
+    from .agent import CatalysisAgent, Session, Toolbox, run_fixed_workflow, write_jobs_from_run
     from .agent.loop import DEFAULT_MODEL
 
     approve = None if args.yes else _console_approve
+    miller = [int(x) for x in args.miller.replace(" ", "").split(",")] if args.miller else None
+    if args.oxide_bulk and not miller:
+        raise SystemExit("--oxide-bulk needs --miller, e.g. --miller 1,1,0")
+    if args.from_run:
+        session = Session.load(args.from_run)
+        toolbox = Toolbox(session, approve=approve, progress=_print_progress)
+        report = write_jobs_from_run(session, toolbox=toolbox)
+        print(json.dumps(report["jobs"], indent=2, default=str, ensure_ascii=False))
+        print(f"\nRun folder: {session.out_dir}")
+        return 0
     session = Session(args.out, actor="script" if args.fixed else "agent")
-    toolbox = Toolbox(session, approve=approve)
+    toolbox = Toolbox(session, approve=approve, progress=_print_progress)
     if args.fixed:
         report = run_fixed_workflow(session, iza_code=args.framework, path=args.structure,
-                                    max_candidates=args.max_candidates, use_mace=not args.no_mace,
-                                    relax_steps=args.relax_steps, toolbox=toolbox)
-        print(json.dumps(report.get("jobs", {}), indent=2, default=str))
+                                    oxide=args.oxide, bulk_path=args.oxide_bulk, miller=miller,
+                                    compensation=args.compensation, max_candidates=args.max_candidates,
+                                    use_mace=not args.no_mace, relax_steps=args.relax_steps, toolbox=toolbox)
+        print(json.dumps(report.get("jobs", {}), indent=2, default=str, ensure_ascii=False))
     else:
-        where = f"the IZA framework {args.framework}" if args.framework else f"the structure file {args.structure}"
+        if args.framework:
+            where = f"the IZA zeolite framework {args.framework}"
+        elif args.structure:
+            where = f"the zeolite framework file {args.structure}"
+        elif args.oxide:
+            where = f"the oxide {args.oxide}" + (f" ({''.join(map(str, miller))}) surface" if miller else " (its default surface)")
+            where += f"; balance the Ni charge with compensation '{args.compensation}'"
+        else:
+            where = f"the bulk oxide file {args.oxide_bulk}, surface ({''.join(map(str, miller))})"
+            where += f"; balance the Ni charge with compensation '{args.compensation}'"
         goal = f"{args.goal}\nStart from {where}. Build at most {args.max_candidates} candidates per site model."
         agent = CatalysisAgent(session, toolbox=toolbox, model=args.model or DEFAULT_MODEL)
         print(agent.run(goal))

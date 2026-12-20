@@ -9,6 +9,7 @@ from ase import Atoms
 from ase.data import atomic_masses
 
 from ..config import Config
+from .hubbard import element_of
 from .pseudopotentials import pseudopotential_map
 
 
@@ -44,18 +45,28 @@ class QEInput:
         if not isinstance(qe["prefix"], str) or not qe["prefix"].strip():
             raise ValueError("QE prefix must be a non-empty string")
 
+    def _labels(self) -> list[str]:
+        labels = self._data()["qe"].get("species_labels")
+        if labels and self.atoms is not None and len(labels) == len(self.atoms):
+            return list(labels)
+        return self.atoms.get_chemical_symbols() if self.atoms is not None else []
+
     def _control_block(self) -> str:
         qe = self._data()["qe"]
         lines = ["&CONTROL", f"  calculation = '{qe.get('calculation', 'scf')}'", f"  prefix = '{qe['prefix']}'"]
         if qe.get("pseudo_dir"):
             lines.append(f"  pseudo_dir = '{qe['pseudo_dir']}'")
+        if qe.get("tefield"):
+            lines.append("  tefield = .true.")
+        if qe.get("dipfield"):
+            lines.append("  dipfield = .true.")
         lines.extend(["/", ""])
         return "\n".join(lines)
 
     def _system_block(self) -> str:
         qe = self._data()["qe"]
         nat = len(self.atoms) if self.atoms is not None else 0
-        ntyp = len(set(self.atoms.get_chemical_symbols())) if self.atoms is not None else 0
+        ntyp = len(set(self._labels())) if self.atoms is not None else 0
         lines = ["&SYSTEM", "  ibrav = 0", f"  nat = {nat}", f"  ntyp = {ntyp}", f"  ecutwfc = {qe['ecutwfc']}", f"  ecutrho = {qe['ecutrho']}", f"  occupations = '{qe['occupations']}'"]
         if qe.get("smearing"):
             lines.append(f"  smearing = '{qe['smearing']}'")
@@ -66,12 +77,15 @@ class QEInput:
         if qe.get("nspin") is not None:
             lines.append(f"  nspin = {qe['nspin']}")
         if qe.get("starting_magnetization") and self.atoms is not None:
-            species = sorted(set(self.atoms.get_chemical_symbols()))
+            species = sorted(set(self._labels()))
             for position, symbol in enumerate(species, start=1):
                 if symbol in qe["starting_magnetization"]:
                     lines.append(f"  starting_magnetization({position}) = {qe['starting_magnetization'][symbol]}")
         if qe.get("tot_charge") is not None:
             lines.append(f"  tot_charge = {qe['tot_charge']}")
+        for key in ("edir", "emaxpos", "eopreg", "eamp"):
+            if qe.get(key) is not None:
+                lines.append(f"  {key} = {qe[key]}")
         lines.extend(["/", ""])
         return "\n".join(lines)
 
@@ -95,17 +109,23 @@ class QEInput:
             return "ATOMIC_SPECIES\n"
         overrides = self._data().get("pseudopotentials")
         mapping = pseudopotential_map(self.atoms.get_chemical_symbols(), overrides)
+        symbols = self.atoms.get_chemical_symbols()
         lines = ["ATOMIC_SPECIES"]
-        for symbol in sorted(mapping):
-            number = self.atoms[ self.atoms.get_chemical_symbols().index(symbol) ].number
-            lines.append(f"  {symbol}  {atomic_masses[number]:.4f}  {mapping[symbol]}")
+        for label in sorted(set(self._labels())):
+            element = element_of(label)
+            number = self.atoms[symbols.index(element)].number
+            lines.append(f"  {label}  {atomic_masses[number]:.4f}  {mapping[element]}")
         return "\n".join([*lines, ""])
 
     def _atomic_positions_block(self) -> str:
         if self.atoms is None:
             return "ATOMIC_POSITIONS (angstrom)\n"
+        fixed = set(self._data()["qe"].get("fixed_atoms") or [])
+        labels = self._labels()
         lines = ["ATOMIC_POSITIONS (angstrom)"]
-        lines.extend(f"  {atom.symbol}  {atom.position[0]:.8f}  {atom.position[1]:.8f}  {atom.position[2]:.8f}" for atom in self.atoms)
+        for i, atom in enumerate(self.atoms):
+            flags = "  0  0  0" if i in fixed else ""
+            lines.append(f"  {labels[i]}  {atom.position[0]:.8f}  {atom.position[1]:.8f}  {atom.position[2]:.8f}{flags}")
         return "\n".join([*lines, ""])
 
     def _cell_parameters_block(self) -> str:
@@ -119,8 +139,20 @@ class QEInput:
         mesh = self._data().get("kpoints", {}).get("scf", [6, 6, 1])
         return f"K_POINTS (automatic)\n  {' '.join(str(value) for value in mesh)}  0 0 0\n"
 
+    def _hubbard_block(self) -> str:
+        hubbard = self._data().get("hubbard")
+        if not hubbard or not hubbard.get("U"):
+            return ""
+        lines = [f"HUBBARD {{{hubbard.get('projector', 'ortho-atomic')}}}"]
+        lines.extend(f"  U {manifold} {value}" for manifold, value in hubbard["U"].items())
+        return "\n".join([*lines, ""])
+
     def render(self) -> str:
-        return "\n".join([self._control_block(), self._system_block(), self._electrons_block(), self._ions_cell_blocks(), self._atomic_species_block(), self._atomic_positions_block(), self._cell_parameters_block(), self._k_points_block()])
+        blocks = [self._control_block(), self._system_block(), self._electrons_block(), self._ions_cell_blocks(), self._atomic_species_block(), self._atomic_positions_block(), self._cell_parameters_block(), self._k_points_block()]
+        hubbard = self._hubbard_block()
+        if hubbard:
+            blocks.append(hubbard)
+        return "\n".join(blocks)
 
     def write(self, filename: str | Path) -> Path:
         path = Path(filename)

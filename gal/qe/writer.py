@@ -21,7 +21,8 @@ class QEJobWriter:
         self.jobs_dir = Path(jobs_dir)
         self.slurm = slurm or {}
 
-    def write_job(self, atoms: Atoms, name: str, metadata: dict[str, Any] | None = None) -> Path:
+    def write_job(self, atoms: Atoms, name: str, metadata: dict[str, Any] | None = None,
+                  calculation: str = "scf") -> Path:
         """Create ``name`` folder and write ``pw.in``, ``submit.sh``, metadata."""
         job_dir = self.jobs_dir / name
         suffix = 2
@@ -30,7 +31,7 @@ class QEJobWriter:
             suffix += 1
         job_dir.mkdir(parents=True)
         prefix = job_dir.name
-        self.builder.build(atoms, prefix=prefix).write(job_dir / "pw.in")
+        self.builder.build(atoms, prefix=prefix, calculation=calculation).write(job_dir / "pw.in")
         (job_dir / "submit.sh").write_text(render_slurm_script(job_name=prefix, **self.slurm))
         data = {
             "surface": metadata.get("surface") if metadata else None,

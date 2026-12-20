@@ -6,6 +6,34 @@ All notable changes to GasAdsorptionLab are documented here.
 
 ### Added
 
+- Oxide surfaces for the catalysis agent (`gal.catalysis.oxides`): built-in
+  MgO(100), NiO(100, antiferromagnetic AFM-II), CeO2(111), ZrO2(111),
+  rutile TiO2(110) and alpha-Al2O3(0001), or any bulk CIF with Miller indices;
+  slabs are cut to the thinnest stoichiometric, mirror-symmetric stack of
+  layers, with vacuum and fixed bottom layers.  Grafted Ni2+ / [NiOH]+ sites
+  balanced by surface OH (or a bare adatom), oxide physics checks, and the
+  `get_oxide_slab` agent tool; `gal agent --oxide NAME` or
+  `--oxide-bulk FILE --miller h,k,l`.
+- QE: DFT+U through a `HUBBARD` card (Materials Project U values by default
+  for oxides; QE >= 7.1), spin-labelled species for antiferromagnets
+  (`Ni1`/`Ni2`), dipole correction, `0 0 0` for fixed atoms, and an automatic
+  slab k-mesh.  `QEJobWriter.write_job` takes `calculation=`.
+- `gal agent --from-run DIR` (and `Session.load` / `write_jobs_from_run`)
+  writes the DFT jobs of a finished run without redoing MACE.
+- Progress lines during MACE pre-screening.
+
+### Changed
+
+- Olefin placement chooses the direction and rotation together by placing the
+  whole molecule (more robust next to ligands); a check now rejects any
+  adsorbate atom within 1.6 A of a non-metal atom.
+- MACE relaxations keep constraints already on the structure (fixed slab
+  layers).
+- The `[mlip]` extra caps torch below 2.12 (newer torch drops
+  `torch.jit.script`, used by e3nn).
+- Docs no longer claim Ni sites on MOFs: MOFs can be loaded, but Ni placement
+  on MOF nodes is not implemented.
+
 - `gal.catalysis`: zeolite and MOF frameworks (IZA codes, local files, MOF
   CIF URLs, Materials Project), symmetry-unique T sites, Löwenstein-compliant
   Al substitution, Ni²⁺ (Al pair) and [NiOH]⁺ (single Al) exchange sites,

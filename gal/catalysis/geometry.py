@@ -72,14 +72,16 @@ def fibonacci_sphere(n: int) -> np.ndarray:
 
 
 def open_direction(atoms: Atoms, origin_index: int, probe_lengths=(2.0, 3.0), prefer: np.ndarray | None = None,
-                   exclude: set[int] | None = None, n_directions: int = 400) -> tuple[np.ndarray, float]:
+                   exclude: set[int] | None = None, n_directions: int = 400,
+                   cone: tuple[np.ndarray, float] | None = None) -> tuple[np.ndarray, float]:
     """Direction from atom ``origin_index`` that points into the most open space.
 
     For each trial direction, probe points are placed at ``probe_lengths`` from
     the origin and scored by their distance to the nearest other atom.  The
     direction with the largest worst-case clearance wins; ``prefer`` adds a
     small bias so that ties are broken towards a chemically sensible side.
-    Returns the unit direction and its clearance in Å.
+    ``cone=(axis, min_cos)`` only allows directions within that cone (e.g. the
+    vacuum side of a slab); ``cone=(axis, min_cos, max_cos)`` a band of tilts.  Returns the unit direction and its clearance in Å.
     """
     exclude = set(exclude or ()) | {origin_index}
     origin = atoms.positions[origin_index]
@@ -87,7 +89,14 @@ def open_direction(atoms: Atoms, origin_index: int, probe_lengths=(2.0, 3.0), pr
     keep = np.array([i for i in range(len(atoms)) if i not in exclude], dtype=int)
     others = vectors[keep]
     best_dir, best_score, best_clear = None, -np.inf, 0.0
-    for direction in fibonacci_sphere(n_directions):
+    directions = fibonacci_sphere(n_directions)
+    if cone is not None:
+        cosines = directions @ unit(np.asarray(cone[0], dtype=float))
+        keep = cosines >= cone[1]
+        if len(cone) > 2:
+            keep &= cosines <= cone[2]
+        directions = directions[keep]
+    for direction in directions:
         clearance = min(float(np.min(np.linalg.norm(others - length * direction, axis=1))) for length in probe_lengths)
         score = clearance + (0.3 * float(np.dot(direction, unit(prefer))) if prefer is not None else 0.0)
         if score > best_score:

@@ -13,8 +13,10 @@ Needs the optional ``mace-torch`` package (``pip install mace-torch``).
 
 from __future__ import annotations
 
+import time
 import warnings
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 from ase import Atoms
@@ -50,9 +52,11 @@ class ScreenResult:
 def relax(atoms: Atoms, calculator, fmax: float = 0.1, steps: int = 150, fix_framework: bool = False) -> tuple[Atoms, float, int, bool]:
     """Relax positions with BFGS; returns (relaxed atoms, energy, steps used, converged).
 
-    The returned atoms carry their own energy and forces (a
-    ``SinglePointCalculator``), not the shared, cached MACE calculator, whose
-    results change with every later structure it evaluates.
+    Constraints already on ``atoms`` (e.g. the fixed bottom layers of a slab)
+    are respected and kept on the result.  The returned atoms carry their
+    own energy and forces (a ``SinglePointCalculator``), not the shared,
+    cached MACE calculator, whose results change with every later structure
+    it evaluates.
     """
     from ase.calculators.singlepoint import SinglePointCalculator
     from ase.constraints import FixAtoms
@@ -60,25 +64,35 @@ def relax(atoms: Atoms, calculator, fmax: float = 0.1, steps: int = 150, fix_fra
 
     work = atoms.copy()
     if fix_framework:
-        work.set_constraint(FixAtoms([i for i, s in enumerate(work.get_chemical_symbols()) if s in ("Si", "Al")]))
+        framework = [i for i, s in enumerate(work.get_chemical_symbols()) if s in ("Si", "Al")]
+        work.set_constraint([*work.constraints, FixAtoms(framework)])
     work.calc = calculator
     optimizer = BFGS(work, logfile=None)
     converged = bool(optimizer.run(fmax=fmax, steps=steps))
     energy = float(work.get_potential_energy())
     forces = work.get_forces(apply_constraint=False).copy()
     relaxed = work.copy()
-    relaxed.set_constraint()
+    relaxed.set_constraint([c.copy() for c in atoms.constraints])
     relaxed.calc = SinglePointCalculator(relaxed, energy=energy, forces=forces)
     return relaxed, energy, int(optimizer.nsteps), converged
 
 
 def screen(structures: dict[str, Atoms], model: str = "medium", committee_model: str | None = "small",
-           relax_steps: int = 150, fmax: float = 0.1, device: str = "cpu") -> list[ScreenResult]:
-    """Relax each structure with MACE-MP-0 and (optionally) re-score with a second model."""
+           relax_steps: int = 150, fmax: float = 0.1, device: str = "cpu",
+           progress: Callable[[dict], None] | None = None) -> list[ScreenResult]:
+    """Relax each structure with MACE-MP-0 and (optionally) re-score with a second model.
+
+    ``progress`` is called with a small dict before and after each structure
+    (``event`` = ``"start"`` or ``"done"``), e.g. to print progress.
+    """
     calc = mace_calculator(model, device)
     second = mace_calculator(committee_model, device) if committee_model else None
     results = []
-    for sid, atoms in structures.items():
+    total = len(structures)
+    for n, (sid, atoms) in enumerate(structures.items(), start=1):
+        started = time.perf_counter()
+        if progress:
+            progress({"event": "start", "index": n, "total": total, "structure_id": sid, "natoms": len(atoms)})
         relaxed, energy, nsteps, converged = relax(atoms, calc, fmax=fmax, steps=relax_steps)
         shift = relaxed.positions - atoms.positions
         shift -= np.round(shift @ np.linalg.inv(atoms.cell.array)) @ atoms.cell.array
@@ -88,6 +102,9 @@ def screen(structures: dict[str, Atoms], model: str = "medium", committee_model:
             probe.calc = second
             result.committee_energy_eV = float(probe.get_potential_energy())
         results.append(result)
+        if progress:
+            progress({"event": "done", "index": n, "total": total, "structure_id": sid, "steps": nsteps,
+                      "converged": converged, "seconds": round(time.perf_counter() - started, 1)})
     return results
 
 
