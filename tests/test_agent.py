@@ -59,10 +59,17 @@ def test_agent_loop_runs_tools_recovers_and_logs(tmp_path):
     kinds = [e["event"] for e in events]
     assert "tool_error" in kinds  # the bad framework id came back as an error, not a crash
     assert "human_decision" in kinds
-    jobs = list((tmp_path / "run" / "qe_jobs").glob("*/pw.in"))
-    assert len(jobs) == 1
-    pw = jobs[0].read_text()
+    jobs = {p.parent.name: p for p in (tmp_path / "run" / "qe_jobs").glob("*/pw.in")}
+    # complex and bare site, each as singlet and triplet, plus one gas-phase C2H4
+    assert len(jobs) == 5
+    assert sum(name.endswith("_singlet") for name in jobs) == 2 and sum(name.endswith("_triplet") for name in jobs) == 2
+    assert sum("_bare" in name for name in jobs) == 2 and any(name.startswith("C2H4_gas") for name in jobs)
+    complex_triplet = next(p for n, p in jobs.items() if "_bare" not in n and n.endswith("_triplet"))
+    pw = complex_triplet.read_text()
     assert "calculation = 'relax'" in pw and "nspin = 2" in pw and "starting_magnetization" in pw
+    assert "tot_magnetization = 2" in pw
+    gas = next(p for n, p in jobs.items() if n.startswith("C2H4_gas")).read_text()
+    assert "nspin = 1" in gas and "nat = 6" in gas and "Ni" not in gas
 
 
 def test_write_is_blocked_when_checks_fail(tmp_path):

@@ -60,3 +60,44 @@ def test_job_writer_creates_input_slurm_and_metadata(tmp_path):
     assert metadata["orientation"] == "n-down"
     assert metadata["formula"] == "MoS"
     assert metadata["generated_at"]
+
+
+def test_pslibrary_names_are_real_files():
+    # names as pslibrary 1.0.0 paw_ps_high.job writes them
+    assert pseudopotential_for("H") == "H.pbe-kjpaw_psl.1.0.0.UPF"
+    assert pseudopotential_for("Ce") == "Ce.pbe-spdfn-kjpaw_psl.1.0.0.UPF"
+    assert pseudopotential_for("Ni") == "Ni.pbe-spn-kjpaw_psl.1.0.0.UPF"
+    assert pseudopotential_for("O") == "O.pbe-n-kjpaw_psl.1.0.0.UPF"
+    assert pseudopotential_for("C") == "C.pbe-n-kjpaw_psl.1.0.0.UPF"
+
+
+def test_writer_flags_missing_pseudopotentials(tmp_path):
+    import json
+    import warnings
+
+    from ase import Atoms
+
+    from gal.qe import QEInputBuilder, QEJobWriter
+
+    pseudo = tmp_path / "pseudo"
+    pseudo.mkdir()
+    (pseudo / "O.pbe-n-kjpaw_psl.1.0.0.UPF").write_text("x")
+    builder = QEInputBuilder(pseudo_dir=str(pseudo))
+    atoms = Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]], cell=[10, 10, 10], pbc=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        job = QEJobWriter(builder, jobs_dir=tmp_path / "jobs").write_job(atoms, "water")
+    assert any("pw.x will stop" in str(w.message) for w in caught)
+    meta = json.loads((job / "metadata.json").read_text())
+    assert meta["missing_pseudopotentials"] == {"H": "H.pbe-kjpaw_psl.1.0.0.UPF"}
+
+
+def test_tot_magnetization_is_written_only_with_spin():
+    from ase import Atoms
+
+    from gal.qe import QEInputBuilder
+
+    atoms = Atoms("Ni", positions=[[0, 0, 0]], cell=[8, 8, 8], pbc=True)
+    spin = QEInputBuilder(nspin=2, starting_magnetization={"Ni": 0.5}, tot_magnetization=2).build(atoms).render()
+    assert "tot_magnetization = 2" in spin
+    assert "tot_magnetization" not in QEInputBuilder(nspin=1, tot_magnetization=2).build(atoms).render()

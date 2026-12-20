@@ -81,12 +81,12 @@ During MACE pre-screening each structure prints a progress line, e.g.
 | Tool | What it does |
 | --- | --- |
 | `get_framework` | Loads a zeolite by IZA code (CHA, MFI, FAU, …) or a local CIF/POSCAR. Zeolite CIFs are cached in `$GAL_CACHE` or `~/.cache/gal/frameworks`. |
-| `get_oxide_slab` | Builds a stoichiometric, nonpolar oxide slab with 15 Å of vacuum and the bottom half of the layers fixed (see below). |
+| `get_oxide_slab` | Builds a stoichiometric, nonpolar oxide slab with 15 Å of vacuum and the bottom half of its stoichiometric repeat units fixed (whole O-Ce-O trilayers on CeO₂(111); see below). |
 | `build_ni_sites` | Zeolite: finds symmetry-unique T sites, substitutes Al following Löwenstein's rule (no Al–O–Al), and places the cation where it binds framework oxygens. Ni²⁺ is compensated by an Al pair 4.0–6.5 Å apart; [NiOH]⁺ by a single Al, with Ni–O(H) 1.80 Å and O–H 0.97 Å. Oxide: see "Grafted Ni sites" below. |
 | `add_olefin` | Places ethylene as an η² π-complex on Ni, with the C=C midpoint 1.95 Å from Ni (Ni–C ≈ 2.06 Å). The direction and rotation are chosen together, by placing the whole molecule, to keep it as far as possible from every other atom; on oxides only the vacuum side is tried. |
 | `check_structures` | Physics checks (see below). |
 | `prescreen_mace` | Relaxes candidates with MACE-MP-0 (medium) and ranks them by relative energy within each formula. A second model (MACE-MP-0 small) acts as a committee: a spread above 0.10 eV flags the result as uncertain. Fixed slab layers stay fixed. |
-| `write_qe_jobs` | Writes `pw.in`, `submit.sh` and `metadata.json` per structure: spin-polarised (`nspin=2`, starting moment on Ni), Grimme-D3, `relax`. Oxide jobs also get DFT+U, spin-labelled species, a slab k-mesh, dipole correction and fixed bottom layers. Refuses structures that failed the checks, needs a stated reason, and asks for approval before writing. |
+| `write_qe_jobs` | Writes `pw.in`, `submit.sh` and `metadata.json` per structure: spin-polarised (`nspin=2`, starting moment on Ni), Grimme-D3, `relax`. Every Ni structure is written once per spin state (`_singlet`, `tot_magnetization = 0`; `_triplet`, `= 2`). Each complex also gets a bare-site job (`_bare`, the adsorbate removed) and the run gets one gas-phase molecule job (`C2H4_gas`, 15 Å box, Γ point, `nspin=1`), so BE = E(complex) − E(bare) − E(C2H4) can be computed. Oxide jobs also get DFT+U, spin-labelled species, a slab k-mesh, dipole correction and fixed bottom layers. Refuses structures that failed the checks, needs a stated reason, and asks for approval before writing. |
 | `list_structures` | Lists everything built so far, with check and MACE results. |
 
 ## Oxide slabs
@@ -223,7 +223,7 @@ reopen a run and write its jobs later.
 | k-points | Γ only | in-plane `ceil(25 Å / a_i)`, 1 along z (3×3×1 for ~12 Å cells) |
 | DFT+U | none | `HUBBARD {ortho-atomic}`: Ni 3d 6.2, Co 3.32, Fe 5.3, Mn 3.9, Cr 3.7, V 3.25, Mo 4.38, W 6.2 eV (Materials Project); Ce 4f 4.5, Ti 3d 4.2 eV (common literature values) |
 | dipole correction | none | `tefield`/`dipfield` along z, sawtooth in the vacuum |
-| fixed atoms | none | bottom half of the slab layers (`0 0 0`) |
+| fixed atoms | none | bottom half of the slab's stoichiometric units, e.g. 1 of 3 CeO₂ trilayers (`0 0 0`) |
 
 Notes on these settings:
 

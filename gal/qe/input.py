@@ -83,6 +83,8 @@ class QEInput:
                     lines.append(f"  starting_magnetization({position}) = {qe['starting_magnetization'][symbol]}")
         if qe.get("tot_charge") is not None:
             lines.append(f"  tot_charge = {qe['tot_charge']}")
+        if qe.get("tot_magnetization") is not None:
+            lines.append(f"  tot_magnetization = {qe['tot_magnetization']}")
         for key in ("edir", "emaxpos", "eopreg", "eamp"):
             if qe.get(key) is not None:
                 lines.append(f"  {key} = {qe[key]}")

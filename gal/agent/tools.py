@@ -10,11 +10,17 @@ Two kinds of host are supported: all-silica zeolite frameworks (Ni placed by
 Al substitution) and oxide slabs (Ni grafted on surface O, charge-balanced by
 surface OH).  The same ``build_ni_sites``/``add_olefin``/``prescreen_mace``/
 ``write_qe_jobs`` tools work on both; oxide jobs get DFT+U, spin-labelled
-species, a slab k-mesh, dipole correction and fixed bottom layers.
+species, a slab k-mesh, dipole correction and fixed bottom layers (whole
+stoichiometric units).  Each Ni structure is written in every spin state
+(singlet/triplet by default), with bare-site and gas-molecule reference jobs
+for the binding energy.
 """
 
 from __future__ import annotations
 
+import copy
+import json
+from pathlib import Path
 from typing import Any, Callable
 
 from ..catalysis import check_structure, fetch_zeolite, generate_ni_sites, load_framework, place_olefin_eta2
@@ -104,12 +110,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "write_qe_jobs",
-        "description": "Write spin-polarised Quantum ESPRESSO relax jobs (pw.in, submit.sh, metadata.json) for structures that passed the physics checks. Oxide jobs automatically get DFT+U (Materials Project U values), antiferromagnetic species where present, a slab k-mesh, dipole correction and fixed bottom layers. Needs human approval. Use only for the shortlisted structures.",
+        "description": "Write spin-polarised Quantum ESPRESSO relax jobs (pw.in, submit.sh, metadata.json) for structures that passed the physics checks. Oxide jobs automatically get DFT+U (Materials Project U values), antiferromagnetic species where present, a slab k-mesh, dipole correction and fixed bottom layers. Every Ni structure gets one job per spin state (default singlet, tot_magnetization 0, and triplet, 2). Unless references=false, also writes the bare-site job (adsorbate removed) for each complex and one gas-molecule job, so the binding energy can be computed. Needs human approval. Use only for the shortlisted structures.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "structure_ids": {"type": "array", "items": {"type": "string"}},
                 "reason": {"type": "string", "description": "Why these structures deserve DFT"},
+                "references": {"type": "boolean", "default": True,
+                               "description": "Also write the bare-site and gas-molecule reference jobs needed for the binding energy"},
             },
             "required": ["structure_ids", "reason"],
         },
@@ -128,7 +136,12 @@ class Toolbox:
     def __init__(self, session: Session, approve: Approver | None = None, qe_builder: QEInputBuilder | None = None,
                  slurm: dict | None = None, mace_model: str = "medium", committee_model: str = "small",
                  cache_dir: str | None = None, hubbard_u: dict[str, float] | None = None,
-                 progress: Callable[[dict], None] | None = None) -> None:
+                 progress: Callable[[dict], None] | None = None,
+                 spin_states: dict[str, float] | None = None, write_references: bool = True,
+                 gas_box: float = 15.0) -> None:
+        """``spin_states`` maps a label to QE ``tot_magnetization``; every Ni structure gets one job per
+        entry (default singlet 0 and triplet 2 for Ni2+ d8).  Pass ``{}`` for one unconstrained job.
+        ``write_references`` adds the bare-site and gas-molecule jobs a binding energy needs."""
         self.session = session
         self.approve = approve
         self.qe_builder = qe_builder or QEInputBuilder(
@@ -141,6 +154,9 @@ class Toolbox:
         self.cache_dir = cache_dir
         self.hubbard_u = dict(DEFAULT_OXIDE_U if hubbard_u is None else hubbard_u)
         self.progress = progress
+        self.spin_states = {"singlet": 0, "triplet": 2} if spin_states is None else dict(spin_states)
+        self.write_references = write_references
+        self.gas_box = gas_box
 
     # ------------------------------------------------------------------
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -245,7 +261,7 @@ class Toolbox:
                 "result: confirm with DFT. Check relaxed_checks: a structure whose atoms moved into a different "
                 "bonding pattern fails them."}
 
-    def _tool_write_qe_jobs(self, structure_ids: list[str], reason: str) -> dict:
+    def _tool_write_qe_jobs(self, structure_ids: list[str], reason: str, references: bool | None = None) -> dict:
         if not structure_ids:
             return {"written": [], "note": "no structures given; nothing to write"}
         records = [self.session.get(sid) for sid in structure_ids]
@@ -256,46 +272,149 @@ class Toolbox:
                 blocked[record.sid] = check["errors"]
         if blocked:
             return {"written": [], "blocked_by_physics_checks": blocked}
+        with_refs = self.write_references if references is None else bool(references)
+        bare, molecules, ref_problems = ([], [], {})
+        if with_refs:
+            bare, molecules, ref_problems = self._reference_records(records)
         request = f"Write DFT jobs for {structure_ids}? Reason given: {reason}"
+        if bare or molecules:
+            request += (f" Also writes {len(bare)} bare-site and {len(molecules)} gas-molecule reference job(s) "
+                        "for the binding energy.")
         approved = True if self.approve is None else bool(self.approve(request))
         self.session.log("human_decision", {"request": request, "approved": approved}, actor="human")
         if not approved:
             return {"written": [], "human_approved": False, "note": "A human declined; ask what to change or stop."}
         written = []
         settings = {}
-        for record in records:
-            builder = self._builder_for(record.atoms)
-            writer = QEJobWriter(builder, jobs_dir=self.session.out_dir / "qe_jobs", slurm=self.slurm)
+        jobs_dir = self.session.out_dir / "qe_jobs"
+        for record in [*records, *bare]:
+            for spin_label, tot_mag in self._spin_states_for(record.atoms):
+                builder = self._builder_for(record.atoms, tot_magnetization=tot_mag)
+                name = record.sid if spin_label is None else f"{record.sid}_{spin_label}"
+                writer = QEJobWriter(builder, jobs_dir=jobs_dir, slurm=self.slurm)
+                job_dir = writer.write_job(record.atoms, name, calculation="relax",
+                                           metadata={**record.info, "reason": reason, "structure_hash": record.hash,
+                                                     "mace": record.screen, "role": record.info.get("role", "site"),
+                                                     "spin_state": spin_label, "tot_magnetization": tot_mag})
+                written.append(str(job_dir))
+                config = builder.configuration(record.atoms, job_dir.name, "relax")
+                qe = config["qe"]
+                settings[job_dir.name] = {
+                    "kpts": config["kpoints"]["scf"],
+                    "starting_magnetization": qe.get("starting_magnetization"),
+                    "tot_magnetization": qe.get("tot_magnetization"),
+                    "hubbard_U": (config.get("hubbard") or {}).get("U"),
+                    "dipole_correction": bool(qe.get("dipfield")),
+                    "n_fixed_atoms": len(qe.get("fixed_atoms") or []),
+                }
+        for record in molecules:
+            builder = self._molecule_builder()
+            writer = QEJobWriter(builder, jobs_dir=jobs_dir, slurm=self.slurm)
             job_dir = writer.write_job(record.atoms, record.sid, calculation="relax",
-                                       metadata={**record.info, "reason": reason, "structure_hash": record.hash,
-                                                 "mace": record.screen})
+                                       metadata={**record.info, "reason": reason, "structure_hash": record.hash})
             written.append(str(job_dir))
-            config = builder.configuration(record.atoms, record.sid, "relax")
-            qe = config["qe"]
-            settings[record.sid] = {
-                "kpts": config["kpoints"]["scf"],
-                "starting_magnetization": qe.get("starting_magnetization"),
-                "hubbard_U": (config.get("hubbard") or {}).get("U"),
-                "dipole_correction": bool(qe.get("dipfield")),
-                "n_fixed_atoms": len(qe.get("fixed_atoms") or []),
-            }
-        return {"written": written, "human_approved": True,
-                "common": {"calculation": "relax", "nspin": 2, "vdw_corr": builder.vdw_corr,
-                           "ecutwfc": builder.ecutwfc, "ecutrho": builder.ecutrho},
-                "per_job": settings,
-                "note": "Check pseudopotential names, cutoffs and U values against your setup before submitting "
-                        "(DFT+U needs QE >= 7.1 for the HUBBARD card)."}
+            settings[job_dir.name] = {"kpts": [1, 1, 1], "nspin": 1, "box_A": round(float(record.atoms.cell[0, 0]), 2)}
+        result = {"written": written, "human_approved": True,
+                  "common": {"calculation": "relax", "vdw_corr": self.qe_builder.vdw_corr,
+                             "ecutwfc": self.qe_builder.ecutwfc, "ecutrho": self.qe_builder.ecutrho},
+                  "per_job": settings,
+                  "note": "Binding energy: BE = E(site+adsorbate) - E(bare site) - E(gas molecule), each at its "
+                          "lowest-energy spin state (or compare like-for-like spin states). Check cutoffs and U "
+                          "values against your setup before submitting (DFT+U needs QE >= 7.1 for the HUBBARD card)."}
+        if self.spin_states:
+            result["spin_states"] = dict(self.spin_states)
+        if ref_problems:
+            result["reference_problems"] = ref_problems
+        missing = {}
+        for job in written:
+            meta = json.loads((Path(job) / "metadata.json").read_text())
+            if meta.get("missing_pseudopotentials"):
+                missing.update(meta["missing_pseudopotentials"])
+        if missing:
+            result["missing_pseudopotentials"] = missing
+        return result
 
-    def _builder_for(self, atoms) -> QEInputBuilder:
-        """The run's QE settings, plus slab settings for oxide hosts."""
+    def _spin_states_for(self, atoms) -> list[tuple[str | None, float | None]]:
+        """(label, tot_magnetization) pairs: every configured spin state for a structure with Ni, else one job."""
+        if self.spin_states and "Ni" in atoms.get_chemical_symbols():
+            return list(self.spin_states.items())
+        return [(None, None)]
+
+    def _reference_records(self, records: list[Record]) -> tuple[list[Record], list[Record], dict]:
+        """Bare-site and gas-molecule reference records for every structure carrying an adsorbate.
+
+        The bare site is the (MACE-relaxed) complex with the adsorbate removed, so it shares the
+        complex's slab/framework geometry, fixed atoms and settings; DFT relaxes it from there.
+        Records are made once and reused, so repeated calls do not duplicate them.
+        """
+        from ase import Atoms
+
+        from ..gas import Gas
+
+        bare, molecules, problems = [], [], {}
+        seen_molecules: set[str] = set()
+        existing = {(r.parent, r.kind): r for r in self.session.records.values()
+                    if r.kind in ("bare_reference", "gas_reference")}
+        for record in records:
+            ads = record.info.get("adsorbate_indices")
+            if not ads:
+                continue
+            key = (record.sid, "bare_reference")
+            if key in existing:
+                ref = existing[key]
+            else:
+                atoms = record.atoms.copy()
+                del atoms[sorted(int(i) for i in ads)]
+                info = {k: v for k, v in record.info.items()
+                        if k not in ("adsorbate_indices", "adsorbate", "binding_mode", "metal_C_distances_A",
+                                     "closest_framework_contact_A", "open_space_clearance_A")}
+                info.update({"role": "bare_site_reference", "reference_for": record.sid})
+                ref = self.session.add(f"{record.sid}_bare", atoms, "bare_reference", record.sid, info)
+                existing[key] = ref
+            check = ref.current_check() or self._check(ref)
+            if check["passed"]:
+                bare.append(ref)
+            else:
+                problems[ref.sid] = check["errors"]
+            formula = str(record.info.get("adsorbate") or "")
+            if formula and formula not in seen_molecules:
+                seen_molecules.add(formula)
+                prior = next((r for r in self.session.records.values()
+                              if r.kind == "gas_reference" and r.info.get("adsorbate") == formula), None)
+                if prior is None:
+                    mol = Gas(formula).atoms.copy()
+                    box = self.gas_box
+                    mol = Atoms(mol.get_chemical_symbols(), positions=mol.positions, cell=[box, box, box], pbc=True)
+                    mol.center()
+                    prior = self.session.add(f"{formula}_gas", mol, "gas_reference", None,
+                                             {"role": "gas_molecule_reference", "adsorbate": formula, "box_A": box})
+                molecules.append(prior)
+        return bare, molecules, problems
+
+    def _molecule_builder(self) -> QEInputBuilder:
+        """Closed-shell molecule in a box: Gamma point, no spin, same cutoffs, pseudopotentials and vdW."""
+        base = self.qe_builder
+        return QEInputBuilder(
+            pseudo_dir=base.pseudo_dir, ecutwfc=base.ecutwfc, ecutrho=base.ecutrho, kpts=(1, 1, 1), xc=base.xc,
+            pseudopotentials=base.pseudopotentials, occupations=base.occupations, conv_thr=base.conv_thr,
+            smearing=base.smearing, degauss=base.degauss, vdw_corr=base.vdw_corr, nspin=1,
+        )
+
+    def _builder_for(self, atoms, tot_magnetization: float | None = None) -> QEInputBuilder:
+        """The run's QE settings, plus slab settings for oxide hosts and an optional fixed net spin."""
         base = self.qe_builder
         if not is_oxide_host(atoms):
-            return base
+            if tot_magnetization is None:
+                return base
+            builder = copy.copy(base)
+            builder.tot_magnetization = tot_magnetization
+            return builder
         return QEInputBuilder(
             pseudo_dir=base.pseudo_dir, ecutwfc=base.ecutwfc, ecutrho=base.ecutrho, kpts=base.kpts, xc=base.xc,
             pseudopotentials=base.pseudopotentials, occupations=base.occupations, conv_thr=base.conv_thr,
             smearing=base.smearing, degauss=base.degauss, vdw_corr=base.vdw_corr, nspin=2,
             starting_magnetization={"Ni": 0.5, **base.starting_magnetization}, tot_charge=base.tot_charge,
+            tot_magnetization=tot_magnetization,
             hubbard_u=self.hubbard_u, dipole_correction=True, fix_constrained_atoms=True, slab_k_density=25.0,
         )
 

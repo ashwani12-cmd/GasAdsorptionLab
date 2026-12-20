@@ -144,11 +144,56 @@ def test_toolbox_writes_oxide_jobs_and_reports_settings(tmp_path):
     sid = site["candidates"][0]["id"]
     ads = tools.call("add_olefin", {"structure_ids": [sid]})["structures"][0]["id"]
     result = tools.call("write_qe_jobs", {"structure_ids": [ads], "reason": "test"})
-    settings = result["per_job"][ads]
+    settings = result["per_job"][f"{ads}_triplet"]
     assert settings["hubbard_U"] == {"Ni-3d": 6.2, "Ti-3d": 4.2}
     assert settings["dipole_correction"] and settings["n_fixed_atoms"] > 0
-    pw = next((tmp_path / "run" / "qe_jobs").glob("*/pw.in")).read_text()
-    assert "calculation = 'relax'" in pw and "HUBBARD" in pw
+    assert settings["tot_magnetization"] == 2 and result["per_job"][f"{ads}_singlet"]["tot_magnetization"] == 0
+    bare = [name for name in result["per_job"] if "_bare" in name]
+    assert len(bare) == 2  # bare site as singlet and triplet
+    assert result["per_job"][bare[0]]["n_fixed_atoms"] == settings["n_fixed_atoms"]
+    pw = (tmp_path / "run" / "qe_jobs" / f"{ads}_triplet" / "pw.in").read_text()
+    assert "calculation = 'relax'" in pw and "HUBBARD" in pw and "tot_magnetization = 2" in pw
+    bare_pw = (tmp_path / "run" / "qe_jobs" / bare[0] / "pw.in").read_text()
+    assert "  C  " not in bare_pw and "nat = " in bare_pw
+    assert any(name.startswith("C2H4_gas") for name in result["per_job"])
+
+
+def test_write_qe_jobs_options_one_unconstrained_job_without_references(tmp_path):
+    session = Session(tmp_path / "run")
+    tools = Toolbox(session, approve=lambda r: True, spin_states={})
+    slab = tools.call("get_oxide_slab", {"oxide": "CeO2"})
+    sid = tools.call("build_ni_sites", {"framework_id": slab["slab_id"], "species": "Ni", "max_candidates": 1})["candidates"][0]["id"]
+    ads = tools.call("add_olefin", {"structure_ids": [sid]})["structures"][0]["id"]
+    result = tools.call("write_qe_jobs", {"structure_ids": [ads], "reason": "test", "references": False})
+    assert list(result["per_job"]) == [ads]
+    assert "tot_magnetization" not in (tmp_path / "run" / "qe_jobs" / ads / "pw.in").read_text()
+
+
+def test_reference_records_are_reused_across_calls(tmp_path):
+    session = Session(tmp_path / "run")
+    tools = Toolbox(session, approve=lambda r: True)
+    slab = tools.call("get_oxide_slab", {"oxide": "CeO2"})
+    sid = tools.call("build_ni_sites", {"framework_id": slab["slab_id"], "species": "Ni", "max_candidates": 1})["candidates"][0]["id"]
+    ads = tools.call("add_olefin", {"structure_ids": [sid]})["structures"][0]["id"]
+    tools.call("write_qe_jobs", {"structure_ids": [ads], "reason": "first"})
+    tools.call("write_qe_jobs", {"structure_ids": [ads], "reason": "again"})
+    kinds = [r.kind for r in session.records.values()]
+    assert kinds.count("bare_reference") == 1 and kinds.count("gas_reference") == 1
+
+
+def test_fluorite_111_fixes_whole_trilayers():
+    from gal.catalysis.oxides import atomic_layers, fixed_indices
+
+    slab = build_oxide_slab("CeO2")
+    atoms = slab.atoms
+    layers = atomic_layers(atoms)
+    fixed = set(fixed_indices(atoms))
+    assert len(layers) == 9 and len(fixed) == 27  # bottom O-Ce-O trilayer of three
+    assert all(set(layer) <= fixed for layer in layers[:3]) and not fixed & set(i for l in layers[3:] for i in l)
+    symbols = atoms.get_chemical_symbols()
+    assert sum(symbols[i] == "O" for i in fixed) == 2 * sum(symbols[i] == "Ce" for i in fixed)
+    # rocksalt (100): every layer is a unit, so the old count is unchanged
+    assert build_oxide_slab("MgO").summary()["n_fixed"] == 64
 
 
 def _fake_screen(structures, progress=None, **kwargs):
@@ -223,7 +268,7 @@ def test_agent_drives_the_oxide_tools(tmp_path):
     session = Session(tmp_path / "run")
     agent = CatalysisAgent(session, client=OxidePlanClient(), approve=lambda r: True)
     assert "Done" in agent.run("Screen grafted Ni on CeO2(111)")
-    pw = next((tmp_path / "run" / "qe_jobs").glob("*/pw.in")).read_text()
+    pw = next((tmp_path / "run" / "qe_jobs").glob("*_triplet/pw.in")).read_text()
     assert "U Ce-4f 4.5" in pw and "U Ni-3d 6.2" in pw
 
 

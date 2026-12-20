@@ -4,7 +4,26 @@ All notable changes to GasAdsorptionLab are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- Default pseudopotentials are now the real pslibrary 1.0.0 PAW file names
+  (from `paw_ps_high.job`), e.g. `H.pbe-kjpaw_psl.1.0.0.UPF`,
+  `Ce.pbe-spdfn-kjpaw_psl.1.0.0.UPF`, `Ni.pbe-spn-kjpaw_psl.1.0.0.UPF`; the old
+  `<El>.pbe-n-...` pattern named files that do not exist for H, Ce, Ni and
+  others.  `QEJobWriter` warns (and records it in `metadata.json`) when a file
+  is missing from a local `pseudo_dir`.
+- Oxide slabs fix whole stoichiometric repeat units (e.g. whole O-Ce-O
+  trilayers) instead of half the atomic layers, which split the middle
+  trilayer of CeO2(111).
+
 ### Added
+
+- `write_qe_jobs` writes the references a binding energy needs: a bare-site
+  job per complex (adsorbate removed) and one gas-molecule job; turn off with
+  `references=false`.
+- Each Ni structure is written in every spin state (`Toolbox(spin_states=...)`,
+  default singlet `tot_magnetization = 0` and triplet `= 2`; `{}` for one
+  unconstrained job).  `QEInputBuilder(tot_magnetization=...)`.
 
 - Oxide surfaces for the catalysis agent (`gal.catalysis.oxides`): built-in
   MgO(100), NiO(100, antiferromagnetic AFM-II), CeO2(111), ZrO2(111),

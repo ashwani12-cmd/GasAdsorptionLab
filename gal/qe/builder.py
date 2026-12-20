@@ -34,6 +34,7 @@ class QEInputBuilder:
         nspin: int = 1,
         starting_magnetization: dict[str, float] | None = None,
         tot_charge: float | None = None,
+        tot_magnetization: float | None = None,
         hubbard_u: dict[str, float] | None = None,
         hubbard_projector: str = "ortho-atomic",
         dipole_correction: bool = False,
@@ -42,6 +43,8 @@ class QEInputBuilder:
     ) -> None:
         """Settings shared by every deck this builder writes.
 
+        ``tot_magnetization`` (nspin=2 only) fixes the cell's net spin,
+        N_up - N_down: 0 for a singlet, 2 for a triplet Ni2+ (d8).
         ``hubbard_u`` (element -> U in eV) adds a ``HUBBARD`` card (QE >= 7.1).
         ``dipole_correction`` adds a sawtooth dipole correction along z, placed
         in the middle of the vacuum.  ``fix_constrained_atoms`` writes
@@ -65,6 +68,7 @@ class QEInputBuilder:
         self.nspin = nspin
         self.starting_magnetization = dict(starting_magnetization or {})
         self.tot_charge = tot_charge
+        self.tot_magnetization = tot_magnetization
         self.hubbard_u = dict(hubbard_u or {})
         self.hubbard_projector = hubbard_projector
         self.dipole_correction = dipole_correction
@@ -104,6 +108,8 @@ class QEInputBuilder:
             qe["starting_magnetization"] = magnetization
         if self.tot_charge is not None:
             qe["tot_charge"] = self.tot_charge
+        if self.tot_magnetization is not None and self.nspin == 2:
+            qe["tot_magnetization"] = self.tot_magnetization
         if self.fix_constrained_atoms:
             from ase.constraints import FixAtoms
 

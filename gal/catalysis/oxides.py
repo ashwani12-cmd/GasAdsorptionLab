@@ -19,7 +19,9 @@ stoichiometric and mirror-symmetric in layer composition (so it carries no
 dipole, Tasker type 1 or 2) and at least ``min_thickness`` thick is kept.
 That picks the standard terminations above without hard-coding them, and it
 works the same way for a bulk CIF you supply.  The bottom half of the slab
-is fixed (bulk-like); vacuum is added along z.
+is fixed (bulk-like), counted in whole stoichiometric repeat units (e.g. whole
+O-Ce-O trilayers) so the frozen region never cuts a unit in half; vacuum is
+added along z.
 
 **Grafted Ni sites.**  ``species="Ni"`` places a Ni²⁺ bonded to surface O,
 charge-balanced by two OH⁻ on nearby surface cations; ``species="NiOH"``
@@ -237,7 +239,8 @@ def build_oxide_slab(oxide: str | Path, miller: tuple[int, int, int] | None = No
     ``oxide`` is a built-in name (``OXIDES``) or the path of a bulk structure
     file (then ``miller`` is in that cell's basis).  ``supercell`` repeats the
     surface cell; by default each in-plane length reaches ``min_surface_length``.
-    Atoms in the bottom ``fix_fraction`` of the layers are fixed.
+    Atoms in the bottom ``fix_fraction`` of the stoichiometric repeat units
+    (whole trilayers on fluorite (111)) are fixed.
     """
     notes: list[str] = []
     if isinstance(oxide, Path) or (isinstance(oxide, str) and oxide not in OXIDES):
@@ -302,8 +305,12 @@ def build_oxide_slab(oxide: str | Path, miller: tuple[int, int, int] | None = No
         _set_afm_111(slab, a or spec["a"])
 
     layers_final = atomic_layers(slab)
-    n_fix = int(math.floor(fix_fraction * len(layers_final)))
-    fixed = sorted(i for layer in layers_final[:n_fix] for i in layer)
+    units = stoichiometric_units(layers_final, slab.get_chemical_symbols(), ratio)
+    if units is None:  # no clean repeat unit (unusual cut): fall back to counting atomic layers
+        units = [[k] for k in range(len(layers_final))]
+        notes.append("slab has no stoichiometric repeat unit; the fixed region is counted in atomic layers")
+    n_fix = int(math.floor(fix_fraction * len(units)))
+    fixed = sorted(i for unit_ in units[:n_fix] for k in unit_ for i in layers_final[k])
     if fixed:
         slab.set_constraint(FixAtoms(indices=fixed))
 
@@ -318,6 +325,31 @@ def build_oxide_slab(oxide: str | Path, miller: tuple[int, int, int] | None = No
         "gal_vacuum": round(float(vacuum), 3), "gal_afm": afm, "gal_symmetric": symmetric,
     })
     return OxideSlab(slab, name, tuple(miller), layer_info, notes)
+
+
+def stoichiometric_units(layers: list[list[int]], symbols: list[str],
+                         ratio: dict[str, int]) -> list[list[int]] | None:
+    """Split layers (bottom to top) into the smallest consecutive stoichiometric groups.
+
+    These are the slab's repeat units: one O-Ce-O trilayer on fluorite (111),
+    one O / Ti2O2 / O trilayer on rutile (110), one mixed layer on rocksalt
+    (100).  Fixing whole units keeps a frozen bulk region that is itself
+    neutral and stoichiometric.  Returns None if the layers cannot be split
+    this way.
+    """
+    units: list[list[int]] = []
+    current: list[int] = []
+    total: dict[str, int] = {}
+    for k, layer in enumerate(layers):
+        current.append(k)
+        for i in layer:
+            total[symbols[i]] = total.get(symbols[i], 0) + 1
+        if _is_stoichiometric(total, ratio):
+            units.append(current)
+            current, total = [], {}
+    if current or not units:
+        return None
+    return units
 
 
 def _set_afm_111(slab: Atoms, a: float) -> None:
