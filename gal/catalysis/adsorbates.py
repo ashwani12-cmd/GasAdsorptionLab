@@ -22,7 +22,7 @@ def _molecule(formula: str) -> Atoms:
 
 def place_olefin_eta2(atoms: Atoms, metal_index: int, formula: str = "C2H4",
                       midpoint_distance: float = ETA2_MIDPOINT, n_rotations: int = 12,
-                      n_directions: int = 300) -> tuple[Atoms, dict]:
+                      n_directions: int = 300, pose: int = 0) -> tuple[Atoms, dict]:
     """Add an olefin η²-bonded to ``metal_index``, pointing into the most open space.
 
     The C=C axis is placed perpendicular to the metal→midpoint vector and the
@@ -31,6 +31,11 @@ def place_olefin_eta2(atoms: Atoms, metal_index: int, formula: str = "C2H4",
     chosen together, by placing the whole molecule, to keep it as far as
     possible from every other atom; on an oxide slab only directions towards
     the vacuum side are tried.
+
+    ``pose`` = 0 gives that best pose; ``pose`` = k gives the k-th best pose
+    whose direction is at least 60 degrees from every better one, so a pose
+    that turns out strained or unbound can be replaced by a genuinely
+    different one.
     """
     molecule = _molecule(formula)
     carbons = [i for i, s in enumerate(molecule.get_chemical_symbols()) if s == "C"]
@@ -62,10 +67,11 @@ def place_olefin_eta2(atoms: Atoms, metal_index: int, formula: str = "C2H4",
     directions = fibonacci_sphere(n_directions)
     if atoms.info.get("gal_host") == "oxide":
         directions = directions[directions[:, 2] >= 0.2]
-    best = None
+    per_direction = []
     for direction in directions:
         center = midpoint_distance * direction
         first_axis = any_perpendicular(direction)
+        best = None
         for k in range(n_rotations):
             angle = np.pi * k / n_rotations
             axis = np.cos(angle) * first_axis + np.sin(angle) * np.cross(direction, first_axis)
@@ -76,8 +82,18 @@ def place_olefin_eta2(atoms: Atoms, metal_index: int, formula: str = "C2H4",
             score = gap + (0.3 * float(direction @ away) if away is not None else 0.0)
             if best is None or score > best[0]:
                 best = (score, gap, positions, direction)
-    _, score, positions, direction = best
-    clearance = score
+        per_direction.append(best)
+    per_direction.sort(key=lambda item: -item[0])
+    chosen = []
+    for candidate in per_direction:
+        if all(float(candidate[3] @ other[3]) <= 0.5 for other in chosen):
+            chosen.append(candidate)
+            if len(chosen) > pose:
+                break
+    if len(chosen) <= pose:
+        raise ValueError(f"only {len(chosen)} distinct pose(s) exist around this metal (pose {pose} requested)")
+    score, gap, positions, direction = chosen[pose]
+    clearance = gap
     combined = atoms.copy()
     start = len(combined)
     combined += Atoms(molecule.get_chemical_symbols(), positions=metal + positions,
@@ -90,7 +106,8 @@ def place_olefin_eta2(atoms: Atoms, metal_index: int, formula: str = "C2H4",
         "metal_index": metal_index,
         "adsorbate_indices": list(range(start, len(combined))),
         "metal_C_distances_A": [round(d, 3) for d in ni_c],
-        "closest_framework_contact_A": round(score, 3),
+        "closest_framework_contact_A": round(gap, 3),
         "open_space_clearance_A": round(float(clearance), 3),
+        "pose": pose,
     }
     return combined, info

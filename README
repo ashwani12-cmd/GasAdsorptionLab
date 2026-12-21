@@ -156,7 +156,13 @@ gal agent --framework CHA --fixed --out runs/cha_fixed   # zeolite, no LLM
 gal agent --oxide CeO2 --fixed --out runs/ceo2           # oxide surface, no LLM
 gal agent --oxide CeO2 --out runs/ceo2_agent             # needs ANTHROPIC_API_KEY
 gal agent --from-run runs/ceo2 --yes                     # write jobs later, no MACE rerun
+gal agent --import-dft runs/ceo2                         # after DFT: BE, MACE error, training data
 ```
+
+The pre-screen reports MACE adsorption energies with a two-model spread; jobs
+can be written for QE and VASP (`--codes qe,vasp`); `--import-dft` reads the
+finished jobs back, computes DFT binding energies and the MACE error, and
+appends the DFT frames to `training_set.extxyz` for fine-tuning the MLIP.
 
 MOFs can be loaded as structures, but Ni sites on MOF nodes are not built yet.
 See [docs/agent.md](docs/agent.md) for options, checks and the run-folder layout.

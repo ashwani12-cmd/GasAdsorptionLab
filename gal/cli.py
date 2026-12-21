@@ -54,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--oxide", help="built-in oxide slab: MgO, NiO, CeO2, ZrO2, TiO2, Al2O3")
     source.add_argument("--oxide-bulk", help="bulk oxide CIF/POSCAR to cut a slab from (needs --miller)")
     source.add_argument("--from-run", help="write DFT jobs for a finished run folder without redoing MACE")
+    source.add_argument("--import-dft", help="read finished DFT jobs of a run folder: binding energies, MACE error, "
+                                             "training_set.extxyz")
     agent_parser.add_argument("--miller", help="surface plane for the oxide slab, e.g. 1,1,1")
     agent_parser.add_argument("--compensation", choices=["hydroxyl", "none"], default="hydroxyl",
                               help="oxides: balance the Ni charge with surface OH (default) or leave a bare adatom")
@@ -64,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
     agent_parser.add_argument("--max-candidates", type=int, default=3)
     agent_parser.add_argument("--relax-steps", type=int, default=150)
     agent_parser.add_argument("--yes", action="store_true", help="approve DFT job writing without asking")
+    agent_parser.add_argument("--codes", default="qe", help="DFT inputs to write: qe, vasp or qe,vasp (default qe)")
+    agent_parser.add_argument("--final-frames-only", action="store_true",
+                              help="--import-dft: add only each job's last frame to the training set")
     args = parser.parse_args(argv)
     if args.command == "agent":
         return _run_agent(args)
@@ -100,20 +105,46 @@ def _print_progress(event: dict) -> None:
               f"{event['seconds']} s", flush=True)
 
 
+def _dft_table(result: dict) -> str:
+    lines = [f"Jobs: {result.get('jobs_total', 0)} found; status {result.get('job_status_counts', {})}"]
+    rows = result.get("binding_energies", [])
+    if rows:
+        lines.append(f"{'structure':44s} {'code':4s} {'BE DFT':>8s} {'E_ads MACE':>10s} {'error':>7s}  status")
+    for r in rows:
+        def f(key):
+            return "" if r.get(key) is None else f"{r[key]:.3f}"
+        flag = "  RETRAIN" if r.get("retrain") else ""
+        lines.append(f"{r['structure_id'][:44]:44s} {r['code']:4s} {f('BE_DFT_eV'):>8s} {f('E_ads_MACE_eV'):>10s} "
+                     f"{f('MACE_error_eV'):>7s}  {r.get('status', '')}{flag}")
+    return "\n".join(lines)
+
+
 def _run_agent(args) -> int:
     import json
 
-    from .agent import CatalysisAgent, Session, Toolbox, run_fixed_workflow, write_jobs_from_run
+    from .agent import (CatalysisAgent, Session, Toolbox, import_dft_results, run_fixed_workflow,
+                        write_jobs_from_run, write_report)
     from .agent.loop import DEFAULT_MODEL
 
     approve = None if args.yes else _console_approve
     miller = [int(x) for x in args.miller.replace(" ", "").split(",")] if args.miller else None
     if args.oxide_bulk and not miller:
         raise SystemExit("--oxide-bulk needs --miller, e.g. --miller 1,1,0")
+    codes = [c.strip().lower() for c in args.codes.split(",") if c.strip()]
+    if args.import_dft:
+        session = Session.load(args.import_dft)
+        result = import_dft_results(session, all_frames=not args.final_frames_only)
+        write_report(session)
+        print(_dft_table(result))
+        print(f"\nDetails: {session.out_dir / 'dft_results.json'}   Report: {session.out_dir / 'report.md'}")
+        if result.get("training_set"):
+            print(f"Training set: {result['training_set']} (+{result['frames_added_this_import']} frames; "
+                  "labels REF_energy, REF_forces)")
+        return 0
     if args.from_run:
         session = Session.load(args.from_run)
         toolbox = Toolbox(session, approve=approve, progress=_print_progress)
-        report = write_jobs_from_run(session, toolbox=toolbox)
+        report = write_jobs_from_run(session, toolbox=toolbox, codes=codes)
         print(json.dumps(report["jobs"], indent=2, default=str, ensure_ascii=False))
         print(f"\nRun folder: {session.out_dir}")
         return 0
@@ -122,7 +153,7 @@ def _run_agent(args) -> int:
     if args.fixed:
         report = run_fixed_workflow(session, iza_code=args.framework, path=args.structure,
                                     oxide=args.oxide, bulk_path=args.oxide_bulk, miller=miller,
-                                    compensation=args.compensation, max_candidates=args.max_candidates,
+                                    compensation=args.compensation, codes=codes, max_candidates=args.max_candidates,
                                     use_mace=not args.no_mace, relax_steps=args.relax_steps, toolbox=toolbox)
         print(json.dumps(report.get("jobs", {}), indent=2, default=str, ensure_ascii=False))
     else:
@@ -136,7 +167,8 @@ def _run_agent(args) -> int:
         else:
             where = f"the bulk oxide file {args.oxide_bulk}, surface ({''.join(map(str, miller))})"
             where += f"; balance the Ni charge with compensation '{args.compensation}'"
-        goal = f"{args.goal}\nStart from {where}. Build at most {args.max_candidates} candidates per site model."
+        goal = (f"{args.goal}\nStart from {where}. Build at most {args.max_candidates} candidates per site model. "
+                f"Write DFT inputs for: {', '.join(codes)}.")
         agent = CatalysisAgent(session, toolbox=toolbox, model=args.model or DEFAULT_MODEL)
         print(agent.run(goal))
     print(f"\nRun folder: {session.out_dir} (provenance.jsonl, summary.json, structures/, qe_jobs/)")

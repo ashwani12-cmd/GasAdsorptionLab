@@ -6,6 +6,10 @@ All notable changes to GasAdsorptionLab are documented here.
 
 ### Fixed
 
+- DFT selection now really keeps the best candidate of each site model: the
+  site model (Ni2+ / NiOH+) was not carried onto the olefin structures, so on
+  oxides, where both share a formula, one site model could crowd out the other.
+
 - Default pseudopotentials are now the real pslibrary 1.0.0 PAW file names
   (from `paw_ps_high.job`), e.g. `H.pbe-kjpaw_psl.1.0.0.UPF`,
   `Ce.pbe-spdfn-kjpaw_psl.1.0.0.UPF`, `Ni.pbe-spn-kjpaw_psl.1.0.0.UPF`; the old
@@ -18,6 +22,29 @@ All notable changes to GasAdsorptionLab are documented here.
 
 ### Added
 
+- Adsorption energies in the MACE pre-screen: E_ads = E(site+molecule) -
+  E(bare site) - E(molecule), with the bare site and gas molecule relaxed by
+  the same model; the two-model spread on E_ads flags uncertain structures.
+  DFT bare-site jobs start from the MACE-relaxed bare site.
+- Unbound poses: a complex with MACE E_ads > 0 is marked `unbound` (usually
+  the olefin wedged against the framework). The fixed workflow rebuilds it in
+  the next distinct orientation (`add_olefin pose=1, 2`, directions >= 60
+  degrees apart; `place_olefin_eta2(..., pose=k)`) and re-screens; DFT
+  selection prefers bound poses and sends the best unbound one only when no
+  pose of that site model binds.
+- `gal agent --import-dft RUN` / `import_dft_results` (agent tool
+  `import_dft_results`): reads QE `pw.out`, VASP `OUTCAR` or `result.extxyz`,
+  computes the DFT binding energy from the lowest-energy spin states, compares
+  it with MACE (flags errors > 0.1 eV) and appends the DFT frames to
+  `training_set.extxyz` with `REF_energy`/`REF_forces`/`REF_stress` labels for
+  MLIP fine-tuning; re-imports add only new outputs.
+- VASP inputs (`gal.vasp`, `--codes qe,vasp`): POSCAR/INCAR/KPOINTS/
+  POTCAR(.spec)/submit.sh translated from the QE settings of each structure
+  (spin state, MAGMOM, Dudarev U, D3 zero damping as in QE, dipole correction,
+  selective dynamics, same k-mesh).
+- `report.md` and `ranking.png` in every run folder.
+- Adsorption energies, DFT import, VASP inputs and the report are merged from
+  the zeoagent prototype.
 - `write_qe_jobs` writes the references a binding energy needs: a bare-site
   job per complex (adsorbate removed) and one gas-molecule job; turn off with
   `references=false`.

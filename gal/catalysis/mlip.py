@@ -135,3 +135,68 @@ def rank(results: list[ScreenResult], compositions: dict[str, str], disagreement
                 "max_displacement_A": round(r.max_displacement_A, 3),
             })
     return table
+
+
+def gas_reference(formula: str, box: float = 15.0) -> Atoms:
+    """Gas molecule from the package's gas library, centred in a cubic box of side ``box`` Å."""
+    from ..gas import Gas
+
+    molecule = Gas(formula).atoms
+    gas = Atoms(molecule.get_chemical_symbols(), positions=molecule.positions, cell=[box, box, box], pbc=True)
+    gas.center()
+    return gas
+
+
+def adsorption_energies(complexes: dict[str, tuple[Atoms, list[int], str, float, float | None]],
+                        model: str = "medium", committee_model: str | None = "small", relax_steps: int = 150,
+                        fmax: float = 0.1, device: str = "cpu", gas_box: float = 15.0,
+                        progress: Callable[[dict], None] | None = None) -> tuple[dict[str, dict], dict[str, Atoms]]:
+    """MACE adsorption energies E_ads = E(site+molecule) - E(bare site) - E(molecule).
+
+    ``complexes`` maps an id to (relaxed complex, adsorbate indices, adsorbate formula, complex energy with
+    ``model``, complex energy with ``committee_model`` or None).  The bare site is the relaxed complex with
+    the adsorbate removed, relaxed again with ``model`` (constraints kept); each gas molecule is relaxed once
+    in a box.  The committee model scores the same geometries, so ``E_ads_spread_eV`` is the two models'
+    disagreement on the adsorption energy itself.  This follows the zeoagent prototype.
+
+    Returns (results per id, relaxed bare sites per id).
+    """
+    calc = mace_calculator(model, device)
+    second = mace_calculator(committee_model, device) if committee_model else None
+
+    def score(atoms: Atoms) -> float:
+        probe = atoms.copy()
+        probe.calc = second
+        return float(probe.get_potential_energy())
+
+    gases: dict[str, tuple[float, float | None]] = {}
+    for formula in sorted({c[2] for c in complexes.values()}):
+        relaxed_gas, e_gas, _, _ = relax(gas_reference(formula, gas_box), calc, fmax=0.02, steps=300)
+        gases[formula] = (e_gas, score(relaxed_gas) if second else None)
+
+    results: dict[str, dict] = {}
+    bare_sites: dict[str, Atoms] = {}
+    total = len(complexes)
+    for n, (sid, (complex_atoms, ads, formula, e_complex, e_complex_committee)) in enumerate(complexes.items(), 1):
+        started = time.perf_counter()
+        bare = complex_atoms.copy()
+        bare.calc = None
+        del bare[sorted(int(i) for i in ads)]
+        if progress:
+            progress({"event": "start", "index": n, "total": total, "structure_id": f"{sid} (bare site)",
+                      "natoms": len(bare)})
+        relaxed_bare, e_bare, steps, converged = relax(bare, calc, fmax=fmax, steps=relax_steps)
+        e_gas, e_gas_committee = gases[formula]
+        e_ads = e_complex - e_bare - e_gas
+        row = {"E_ads_eV": round(e_ads, 4), "E_bare_eV": round(e_bare, 4), "E_gas_eV": round(e_gas, 4),
+               "bare_relax_converged": converged, "bare_relax_steps": steps, "adsorbate": formula}
+        if second is not None and e_complex_committee is not None:
+            e_ads_c = e_complex_committee - score(relaxed_bare) - e_gas_committee
+            row["E_ads_committee_eV"] = round(e_ads_c, 4)
+            row["E_ads_spread_eV"] = round(abs(e_ads - e_ads_c), 4)
+        results[sid] = row
+        bare_sites[sid] = relaxed_bare
+        if progress:
+            progress({"event": "done", "index": n, "total": total, "structure_id": f"{sid} (bare site)",
+                      "steps": steps, "converged": converged, "seconds": round(time.perf_counter() - started, 1)})
+    return results, bare_sites

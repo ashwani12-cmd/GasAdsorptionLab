@@ -23,6 +23,20 @@ There are two ways to run it:
 
 Both modes write the same run folder, with a provenance record of every step.
 
+The loop it supports:
+
+```
+build host → place Ni sites → add C2H4 → physics checks
+   → MACE-MP-0 pre-screen: relax, E_ads, two-model spread
+   → write DFT jobs (QE and/or VASP; complexes in each spin state + bare-site and gas references)
+   → you run DFT on your cluster
+   → gal agent --import-dft: DFT binding energies, MACE error, training_set.extxyz
+   → fine-tune the MLIP on training_set.extxyz and screen again
+```
+
+The adsorption energies, DFT import, VASP inputs and report come from the
+`zeoagent` prototype, merged into this package.
+
 ## Install
 
 Use a virtual environment (newer Linux distributions block `pip install`
@@ -50,6 +64,12 @@ gal agent --framework CHA --fixed --out runs/cha_fixed
 
 # Oxide surface (built-in), fixed pipeline
 gal agent --oxide CeO2 --fixed --out runs/ceo2
+
+# QE and VASP inputs
+gal agent --framework CHA --fixed --codes qe,vasp --out runs/cha
+
+# After the DFT jobs have run: binding energies, MACE error, training data
+gal agent --import-dft runs/cha
 
 # Your own bulk oxide, cut along a chosen plane
 gal agent --oxide-bulk my_oxide.cif --miller 1,1,0 --fixed --out runs/mine
@@ -83,10 +103,11 @@ During MACE pre-screening each structure prints a progress line, e.g.
 | `get_framework` | Loads a zeolite by IZA code (CHA, MFI, FAU, …) or a local CIF/POSCAR. Zeolite CIFs are cached in `$GAL_CACHE` or `~/.cache/gal/frameworks`. |
 | `get_oxide_slab` | Builds a stoichiometric, nonpolar oxide slab with 15 Å of vacuum and the bottom half of its stoichiometric repeat units fixed (whole O-Ce-O trilayers on CeO₂(111); see below). |
 | `build_ni_sites` | Zeolite: finds symmetry-unique T sites, substitutes Al following Löwenstein's rule (no Al–O–Al), and places the cation where it binds framework oxygens. Ni²⁺ is compensated by an Al pair 4.0–6.5 Å apart; [NiOH]⁺ by a single Al, with Ni–O(H) 1.80 Å and O–H 0.97 Å. Oxide: see "Grafted Ni sites" below. |
-| `add_olefin` | Places ethylene as an η² π-complex on Ni, with the C=C midpoint 1.95 Å from Ni (Ni–C ≈ 2.06 Å). The direction and rotation are chosen together, by placing the whole molecule, to keep it as far as possible from every other atom; on oxides only the vacuum side is tried. |
+| `add_olefin` | Places ethylene as an η² π-complex on Ni, with the C=C midpoint 1.95 Å from Ni (Ni–C ≈ 2.06 Å). The direction and rotation are chosen together, by placing the whole molecule, to keep it as far as possible from every other atom; on oxides only the vacuum side is tried. `pose=1, 2, …` gives the next-best orientations whose directions are at least 60° from every better one. |
 | `check_structures` | Physics checks (see below). |
-| `prescreen_mace` | Relaxes candidates with MACE-MP-0 (medium) and ranks them by relative energy within each formula. A second model (MACE-MP-0 small) acts as a committee: a spread above 0.10 eV flags the result as uncertain. Fixed slab layers stay fixed. |
-| `write_qe_jobs` | Writes `pw.in`, `submit.sh` and `metadata.json` per structure: spin-polarised (`nspin=2`, starting moment on Ni), Grimme-D3, `relax`. Every Ni structure is written once per spin state (`_singlet`, `tot_magnetization = 0`; `_triplet`, `= 2`). Each complex also gets a bare-site job (`_bare`, the adsorbate removed) and the run gets one gas-phase molecule job (`C2H4_gas`, 15 Å box, Γ point, `nspin=1`), so BE = E(complex) − E(bare) − E(C2H4) can be computed. Oxide jobs also get DFT+U, spin-labelled species, a slab k-mesh, dipole correction and fixed bottom layers. Refuses structures that failed the checks, needs a stated reason, and asks for approval before writing. |
+| `prescreen_mace` | Relaxes candidates with MACE-MP-0 (medium) and ranks them by relative energy within each formula. For each complex it also computes the adsorption energy E_ads = E(site+C₂H₄) − E(bare site) − E(C₂H₄): the bare site (the relaxed complex with ethylene removed) and the gas molecule (15 Å box) are relaxed with the same model. A second model (MACE-MP-0 small) scores the same geometries; a structure is flagged uncertain when the two disagree by more than 0.10 eV on E_ads or on the relative energy. E_ads > 0 marks the pose `unbound` (molecule not bound, usually wedged against the framework): rebuild it with `add_olefin pose=1` (then 2) and re-screen; the fixed workflow does this automatically. Fixed slab layers stay fixed. |
+| `write_qe_jobs` | Writes `pw.in`, `submit.sh` and `metadata.json` per structure (and, with `codes: ["qe", "vasp"]`, the same jobs for VASP in `vasp_jobs/`): spin-polarised (`nspin=2`, starting moment on Ni), Grimme-D3, `relax`. Every Ni structure is written once per spin state (`_singlet`, `tot_magnetization = 0`; `_triplet`, `= 2`). Each complex also gets a bare-site job (`_bare`, the adsorbate removed) and the run gets one gas-phase molecule job (`C2H4_gas`, 15 Å box, Γ point, `nspin=1`), so BE = E(complex) − E(bare) − E(C2H4) can be computed. When MACE relaxed the bare site, DFT starts from that geometry. Oxide jobs also get DFT+U, spin-labelled species, a slab k-mesh, dipole correction and fixed bottom layers. Refuses structures that failed the checks, needs a stated reason, and asks for approval before writing. |
+| `import_dft_results` | Reads finished DFT jobs (see "Importing DFT results" below). |
 | `list_structures` | Lists everything built so far, with check and MACE results. |
 
 ## Oxide slabs
@@ -196,14 +217,55 @@ for), because the structure is then no longer the intended π-complex.
   every candidate MACE is unsure about, because MACE-MP-0 was not trained on
   open-shell Ni in these environments and its ranking must be confirmed by DFT.
 
+## Importing DFT results (the active-learning hook)
+
+When the DFT jobs have run (leave each job's output in its folder: `pw.out`
+for QE, `OUTCAR` for VASP, or a `result.extxyz` with energies from any other
+code):
+
+```bash
+gal agent --import-dft runs/cha_fixed
+```
+
+For every complex this:
+
+1. takes the lowest-energy spin state of the complex and of its bare site
+   (singlet or triplet) and the gas-molecule energy;
+2. computes **BE = E(complex) − E(bare site) − E(C₂H₄)**;
+3. compares it with the MACE E_ads of the same structure and flags
+   `retrain` when they differ by more than 0.10 eV;
+4. appends every DFT frame (the whole relaxation; `--final-frames-only` for
+   the last frame) to `training_set.extxyz`, with `REF_energy`, `REF_forces`
+   and `REF_stress` labels.
+
+Fine-tune MACE on that file with, for example,
+`mace_run_train --foundation_model medium --train_file training_set.extxyz
+--energy_key REF_energy --forces_key REF_forces ...` (see the MACE docs), then
+screen again with the fine-tuned model. Jobs still running are listed as
+pending; importing again later adds only new outputs. Relaxations that hit
+their step limit are used but marked, so you can rerun them before trusting
+the BE. Results go to `dft_results.json` and the report.
+
+## Report
+
+`report.md` and `ranking.png` in the run folder are refreshed after the
+pre-screen, after jobs are written and after each import: one row per
+screened structure with its MACE E_ads and spread, the DFT BE and MACE error
+once imported, and what happened to it (sent to DFT, failed checks, not
+selected).
+
 ## Run folder
 
 ```
 runs/ceo2/
-├── provenance.jsonl   # one line per step: tool, inputs, outputs, actor (agent/script/human)
-├── summary.json       # every structure: parent, formula, checks, MACE energy and spread, site info
-├── structures/        # every structure built, as extxyz, named by lineage (CeO2_111_0_Ni_1_C2H4_0)
-└── qe_jobs/           # one folder per approved DFT job
+├── provenance.jsonl     # one line per step: tool, inputs, outputs, actor (agent/script/human)
+├── summary.json         # every structure: parent, formula, checks, MACE E_ads and spread, site info
+├── structures/          # every structure built, as extxyz, named by lineage (CeO2_111_0_Ni_1_C2H4_0)
+├── qe_jobs/             # one folder per approved QE job
+├── vasp_jobs/           # the same jobs for VASP, with --codes qe,vasp
+├── report.md, ranking.png
+├── dft_results.json     # after --import-dft
+└── training_set.extxyz  # after --import-dft: DFT frames for fine-tuning
 ```
 
 Package versions are logged at the start of each run. Structures are
@@ -225,6 +287,18 @@ reopen a run and write its jobs later.
 | dipole correction | none | `tefield`/`dipfield` along z, sawtooth in the vacuum |
 | fixed atoms | none | bottom half of the slab's stoichiometric units, e.g. 1 of 3 CeO₂ trilayers (`0 0 0`) |
 
+With `--codes qe,vasp` (or `vasp`) the same jobs are written for VASP, translated
+from the QE settings of each structure so the two describe the same
+calculation: `ISPIN`/`NUPDOWN` for the spin state, per-atom `MAGMOM` (±2 μB for
+AFM Ni), Dudarev `LDAU` with the same U values (`LDAUL` 2 for d, 3 for f,
+`LASPH`), `IVDW = 11` (D3 zero damping, matching QE's `grimme-d3`), `LDIPOL`/
+`IDIPOL = 3` for slabs, selective dynamics for fixed atoms, the same
+Γ-centred k-mesh, and `ENCUT = 520` eV. Atoms are grouped by element as VASP
+requires (`metadata.json` keeps the order). POTCARs are licensed and not
+shipped: set `VASP_PP_PATH` (the folder containing `potpaw_PBE`) to assemble
+them, or follow `POTCAR.spec` (Materials Project choices: Ni_pv, Ce, Zr_sv,
+Ti_pv, Mg_pv, Al, Si, O, C, H).
+
 Notes on these settings:
 
 - The `HUBBARD` card needs **Quantum ESPRESSO 7.1 or newer**.
@@ -239,15 +313,21 @@ Notes on these settings:
 ## Python API
 
 ```python
-from gal.agent import CatalysisAgent, Session, Toolbox, run_fixed_workflow, write_jobs_from_run
+from gal.agent import (CatalysisAgent, Session, Toolbox, import_dft_results, run_fixed_workflow,
+                       write_jobs_from_run, write_report)
 
 # Fixed pipeline on an oxide
 session = Session("runs/ceo2")
 report = run_fixed_workflow(session, oxide="CeO2", approve=lambda req: True)
 
-# Write jobs later from the saved run
+# Write jobs later from the saved run (QE and VASP)
 session = Session.load("runs/ceo2")
-write_jobs_from_run(session, approve=lambda req: True)
+write_jobs_from_run(session, approve=lambda req: True, codes=["qe", "vasp"])
+
+# After DFT: binding energies, MACE error, training_set.extxyz
+session = Session.load("runs/ceo2")
+print(import_dft_results(session)["binding_energies"])
+write_report(session)
 
 # Agent mode
 session = Session("runs/ceo2_agent")

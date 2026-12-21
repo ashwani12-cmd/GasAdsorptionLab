@@ -212,10 +212,27 @@ def _fake_screen(structures, progress=None, **kwargs):
     return out
 
 
+def _fake_adsorption_energies(complexes, progress=None, **kwargs):
+    """Stand-in for MACE E_ads: bare site = complex minus adsorbate, fixed energies."""
+    results, bare = {}, {}
+    for n, (sid, (atoms, ads, formula, e_complex, e_committee)) in enumerate(complexes.items()):
+        site = atoms.copy()
+        site.calc = None
+        del site[sorted(ads)]
+        site.calc = SinglePointCalculator(site, energy=-90.0, forces=np.zeros((len(site), 3)))
+        e_ads = e_complex + 90.0 + 10.0 - 0.1 * n
+        results[sid] = {"E_ads_eV": round(e_ads, 4), "E_bare_eV": -90.0, "E_gas_eV": -10.0,
+                        "E_ads_committee_eV": round(e_ads + 0.05, 4), "E_ads_spread_eV": 0.05,
+                        "bare_relax_converged": True, "bare_relax_steps": 0, "adsorbate": formula}
+        bare[sid] = site
+    return results, bare
+
+
 def test_fixed_oxide_workflow_then_write_jobs_from_the_finished_run(tmp_path, monkeypatch):
     import gal.catalysis.mlip as mlip
 
     monkeypatch.setattr(mlip, "screen", _fake_screen)
+    monkeypatch.setattr(mlip, "adsorption_energies", _fake_adsorption_energies)
     events = []
     session = Session(tmp_path / "run", actor="script")
     declined = Toolbox(session, approve=lambda r: False, progress=events.append)

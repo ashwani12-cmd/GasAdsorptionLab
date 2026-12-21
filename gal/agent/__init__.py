@@ -6,8 +6,10 @@ fixed order without an LLM; ``write_jobs_from_run`` writes the DFT jobs of a
 finished run without redoing MACE.  All write a provenance log of every step.
 """
 
+from .dft_results import import_dft_results
 from .loop import (DEFAULT_MODEL, SYSTEM_PROMPT, CatalysisAgent, choose_for_dft, run_fixed_workflow,
                    write_jobs_from_run)
+from .report import write_report
 from .session import Session, structure_hash
 from .tools import TOOL_SCHEMAS, Toolbox
 
@@ -19,7 +21,9 @@ __all__ = [
     "Session",
     "Toolbox",
     "choose_for_dft",
+    "import_dft_results",
     "run_fixed_workflow",
     "structure_hash",
     "write_jobs_from_run",
+    "write_report",
 ]

@@ -27,6 +27,7 @@ from ..catalysis import check_structure, fetch_zeolite, generate_ni_sites, load_
 from ..catalysis.oxides import OXIDES, TAG_METAL, build_oxide_slab, generate_oxide_ni_sites, is_oxide_host
 from ..qe import QEInputBuilder, QEJobWriter
 from ..qe.hubbard import DEFAULT_OXIDE_U
+from ..vasp import write_vasp_job
 from .session import Record, Session
 
 Approver = Callable[[str], bool]
@@ -82,6 +83,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "structure_ids": {"type": "array", "items": {"type": "string"}},
                 "molecule": {"type": "string", "enum": ["C2H4"], "default": "C2H4"},
+                "pose": {"type": "integer", "minimum": 0, "maximum": 5, "default": 0,
+                         "description": "0 = best orientation; 1, 2, ... = the next genuinely different ones (>= 60 degrees apart). Use when MACE finds the molecule unbound (E_ads > 0) in a pose."},
             },
             "required": ["structure_ids"],
         },
@@ -97,20 +100,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "prescreen_mace",
-        "description": "Relax the given structures with the MACE-MP-0 foundation model, re-score with a second model size as a committee, and rank candidates of the same composition. Relaxed structures are stored under new ids and re-checked. A shortlist, not a final answer.",
+        "description": "Relax structures with MACE-MP-0 and rank them by energy within each chemical formula. For structures carrying an adsorbate, also computes the adsorption energy E_ads = E(site+molecule) - E(bare site) - E(molecule), with the bare site and gas molecule relaxed by the same model. A second, smaller MACE model scores the same geometries; a structure is flagged uncertain when the two disagree by more than 0.1 eV on E_ads or on the relative energy. Slow (minutes per structure on CPU).",
         "input_schema": {
             "type": "object",
             "properties": {
                 "structure_ids": {"type": "array", "items": {"type": "string"}},
-                "relax_steps": {"type": "integer", "minimum": 0, "maximum": 500, "default": 150},
+                "relax_steps": {"type": "integer", "minimum": 1, "maximum": 500, "default": 150},
                 "committee": {"type": "boolean", "default": True},
+                "adsorption_energy": {"type": "boolean", "default": True,
+                                      "description": "Also relax the bare sites and gas molecule and compute E_ads"},
             },
             "required": ["structure_ids"],
         },
     },
     {
         "name": "write_qe_jobs",
-        "description": "Write spin-polarised Quantum ESPRESSO relax jobs (pw.in, submit.sh, metadata.json) for structures that passed the physics checks. Oxide jobs automatically get DFT+U (Materials Project U values), antiferromagnetic species where present, a slab k-mesh, dipole correction and fixed bottom layers. Every Ni structure gets one job per spin state (default singlet, tot_magnetization 0, and triplet, 2). Unless references=false, also writes the bare-site job (adsorbate removed) for each complex and one gas-molecule job, so the binding energy can be computed. Needs human approval. Use only for the shortlisted structures.",
+        "description": "Write spin-polarised Quantum ESPRESSO (and optionally VASP) relax jobs (pw.in or POSCAR/INCAR/KPOINTS, submit.sh, metadata.json) for structures that passed the physics checks. Oxide jobs automatically get DFT+U (Materials Project U values), antiferromagnetic species where present, a slab k-mesh, dipole correction and fixed bottom layers. Every Ni structure gets one job per spin state (default singlet, tot_magnetization 0, and triplet, 2). Unless references=false, also writes the bare-site job (adsorbate removed) for each complex and one gas-molecule job, so the binding energy can be computed. Needs human approval. Use only for the shortlisted structures.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -118,9 +123,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "reason": {"type": "string", "description": "Why these structures deserve DFT"},
                 "references": {"type": "boolean", "default": True,
                                "description": "Also write the bare-site and gas-molecule reference jobs needed for the binding energy"},
+                "codes": {"type": "array", "items": {"type": "string", "enum": ["qe", "vasp"]}, "default": ["qe"],
+                          "description": "DFT codes to write inputs for (same settings in both)"},
             },
             "required": ["structure_ids", "reason"],
         },
+    },
+    {
+        "name": "import_dft_results",
+        "description": "Read finished DFT jobs of this run (QE pw.out or VASP OUTCAR), compute the DFT binding energy BE = E(complex) - E(bare site) - E(molecule) using each structure's lowest-energy spin state, compare it with the MACE E_ads, flag errors above 0.1 eV, and append the DFT frames to training_set.extxyz for fine-tuning the MLIP. Jobs still running are reported as pending.",
+        "input_schema": {"type": "object", "properties": {
+            "final_frames_only": {"type": "boolean", "default": False,
+                                  "description": "Append only each job's last frame instead of the whole relaxation"}}},
     },
     {
         "name": "list_structures",
@@ -209,6 +223,16 @@ class Toolbox:
             out.append({"id": record.sid, **candidate.info(), "checks": self._check(record)})
         return {"candidates": out}
 
+    def _site_model(self, record: Record) -> str | None:
+        """The site model ("Ni2+", "NiOH+", ...) of a record, looked up along its lineage if needed."""
+        seen = set()
+        while record is not None and record.sid not in seen:
+            seen.add(record.sid)
+            if record.info.get("species"):
+                return record.info["species"]
+            record = self.session.records.get(record.parent) if record.parent else None
+        return None
+
     @staticmethod
     def _metal_index(atoms) -> int:
         """The grafted/exchanged Ni: tagged 1 on oxides; the only Ni in a zeolite."""
@@ -222,11 +246,14 @@ class Toolbox:
             raise ValueError(f"structure must contain exactly one site Ni (has {len(ni)} Ni, {len(tagged)} tagged)")
         return ni[0]
 
-    def _tool_add_olefin(self, structure_ids: list[str], molecule: str = "C2H4") -> dict:
+    def _tool_add_olefin(self, structure_ids: list[str], molecule: str = "C2H4", pose: int = 0) -> dict:
         out = []
         for sid in structure_ids:
             parent = self.session.get(sid)
-            atoms, info = place_olefin_eta2(parent.atoms, self._metal_index(parent.atoms), molecule)
+            atoms, info = place_olefin_eta2(parent.atoms, self._metal_index(parent.atoms), molecule, pose=pose)
+            # keep the site description (species, host, site label) on the new structure
+            info = {**{k: parent.info[k] for k in ("species", "host", "site", "ni_index") if k in parent.info},
+                    **info}
             record = self.session.add(f"{sid}_{molecule}", atoms, "site+adsorbate", sid, info)
             out.append({"id": record.sid, **info, "checks": self._check(record)})
         return {"structures": out}
@@ -234,8 +261,9 @@ class Toolbox:
     def _tool_check_structures(self, structure_ids: list[str]) -> dict:
         return {sid: self._check(self.session.get(sid)) for sid in structure_ids}
 
-    def _tool_prescreen_mace(self, structure_ids: list[str], relax_steps: int = 150, committee: bool = True) -> dict:
-        from ..catalysis.mlip import rank, screen
+    def _tool_prescreen_mace(self, structure_ids: list[str], relax_steps: int = 150, committee: bool = True,
+                             adsorption_energy: bool = True) -> dict:
+        from ..catalysis.mlip import adsorption_energies, rank, screen
 
         records = {sid: self.session.get(sid) for sid in structure_ids}
         failing = [sid for sid, r in records.items() if not (r.current_check() or self._check(r))["passed"]]
@@ -252,16 +280,50 @@ class Toolbox:
             relaxed = self.session.add(f"{result.structure_id}_mace", result.relaxed, "mace_relaxed", parent.sid, info)
             relaxed.screen = by_id[result.structure_id]
             parent.screen = by_id[result.structure_id]
-            by_id[result.structure_id]["site_model"] = parent.info.get("species")
+            by_id[result.structure_id]["site_model"] = self._site_model(parent)
             by_id[result.structure_id]["relaxed_id"] = relaxed.sid
             by_id[result.structure_id]["relaxed_checks"] = self._check(relaxed)
+        if adsorption_energy:
+            complexes = {}
+            for result in results:
+                parent = records[result.structure_id]
+                ads = parent.info.get("adsorbate_indices")
+                if ads and parent.info.get("adsorbate"):
+                    complexes[result.structure_id] = (result.relaxed, list(ads), parent.info["adsorbate"],
+                                                      result.energy_eV, result.committee_energy_eV)
+            if complexes:
+                eads, bare_sites = adsorption_energies(
+                    complexes, model=self.mace_model, committee_model=self.committee_model if committee else None,
+                    relax_steps=relax_steps, gas_box=self.gas_box, progress=self.progress)
+                for sid, values in eads.items():
+                    row = by_id[sid]
+                    row.update(values)
+                    spread = values.get("E_ads_spread_eV")
+                    row["uncertain"] = bool(row["uncertain"] or (spread is not None and spread > 0.10))
+                    row["pose"] = records[sid].info.get("pose", 0)
+                    if values["E_ads_eV"] > 0:
+                        row["unbound"] = True
+                        row["note"] = ("E_ads > 0: the molecule is not bound in this pose (often wedged against the "
+                                       "framework); try add_olefin with another pose before sending it to DFT")
+                    relaxed_id = row["relaxed_id"]
+                    info = {k: v for k, v in records[sid].info.items()
+                            if k not in ("adsorbate_indices", "binding_mode", "metal_C_distances_A",
+                                         "closest_framework_contact_A", "open_space_clearance_A")}
+                    info.update({"role": "bare_site_reference", "reference_for": relaxed_id,
+                                 "mace_model": f"MACE-MP-0 {self.mace_model}"})
+                    bare = self.session.add(f"{relaxed_id}_bare", bare_sites[sid], "mace_relaxed_bare", relaxed_id, info)
+                    row["bare_id"] = bare.sid
+                    row["bare_checks_passed"] = self._check(bare)["passed"]
+        self._write_report()
         return {"model": f"MACE-MP-0 {self.mace_model}", "committee": self.committee_model if committee else None,
-                "ranking": table, "note": "Relative energies compare only structures of the same formula (on oxides, "
+                "ranking": table, "note": "E_ads (eV, negative = binds) uses the bare site and gas molecule relaxed "
+                "by the same model. Relative energies compare only structures of the same formula (on oxides, "
                 "Ni2+ + 2 OH and [NiOH]+ + 1 OH share a formula, so they are ranked as isomers). Shortlist, not a "
                 "result: confirm with DFT. Check relaxed_checks: a structure whose atoms moved into a different "
                 "bonding pattern fails them."}
 
-    def _tool_write_qe_jobs(self, structure_ids: list[str], reason: str, references: bool | None = None) -> dict:
+    def _tool_write_qe_jobs(self, structure_ids: list[str], reason: str, references: bool | None = None,
+                            codes: list[str] | None = None) -> dict:
         if not structure_ids:
             return {"written": [], "note": "no structures given; nothing to write"}
         records = [self.session.get(sid) for sid in structure_ids]
@@ -276,7 +338,11 @@ class Toolbox:
         bare, molecules, ref_problems = ([], [], {})
         if with_refs:
             bare, molecules, ref_problems = self._reference_records(records)
-        request = f"Write DFT jobs for {structure_ids}? Reason given: {reason}"
+        codes = [c.lower() for c in (codes or ["qe"])]
+        unknown = sorted(set(codes) - {"qe", "vasp"})
+        if unknown:
+            raise ValueError(f"unknown DFT code(s) {unknown}; use 'qe' and/or 'vasp'")
+        request = f"Write {'/'.join(c.upper() for c in codes)} DFT jobs for {structure_ids}? Reason given: {reason}"
         if bare or molecules:
             request += (f" Also writes {len(bare)} bare-site and {len(molecules)} gas-molecule reference job(s) "
                         "for the binding energy.")
@@ -292,11 +358,19 @@ class Toolbox:
                 builder = self._builder_for(record.atoms, tot_magnetization=tot_mag)
                 name = record.sid if spin_label is None else f"{record.sid}_{spin_label}"
                 writer = QEJobWriter(builder, jobs_dir=jobs_dir, slurm=self.slurm)
-                job_dir = writer.write_job(record.atoms, name, calculation="relax",
-                                           metadata={**record.info, "reason": reason, "structure_hash": record.hash,
-                                                     "mace": record.screen, "role": record.info.get("role", "site"),
-                                                     "spin_state": spin_label, "tot_magnetization": tot_mag})
-                written.append(str(job_dir))
+                metadata = {**record.info, "reason": reason, "structure_hash": record.hash, "structure_id": record.sid,
+                            "mace": record.screen, "role": record.info.get("role", "site"),
+                            "spin_state": spin_label, "tot_magnetization": tot_mag}
+                if "qe" in codes:
+                    job_dir = writer.write_job(record.atoms, name, calculation="relax", metadata=metadata)
+                    written.append(str(job_dir))
+                if "vasp" in codes:
+                    vasp_dir = write_vasp_job(record.atoms, jobs_dir.parent / "vasp_jobs" / name,
+                                              builder.configuration(record.atoms, name, "relax"),
+                                              metadata=metadata, slurm=self.slurm)
+                    written.append(str(vasp_dir))
+                    if "qe" not in codes:
+                        job_dir = vasp_dir
                 config = builder.configuration(record.atoms, job_dir.name, "relax")
                 qe = config["qe"]
                 settings[job_dir.name] = {
@@ -310,9 +384,17 @@ class Toolbox:
         for record in molecules:
             builder = self._molecule_builder()
             writer = QEJobWriter(builder, jobs_dir=jobs_dir, slurm=self.slurm)
-            job_dir = writer.write_job(record.atoms, record.sid, calculation="relax",
-                                       metadata={**record.info, "reason": reason, "structure_hash": record.hash})
-            written.append(str(job_dir))
+            metadata = {**record.info, "reason": reason, "structure_hash": record.hash, "structure_id": record.sid}
+            if "qe" in codes:
+                job_dir = writer.write_job(record.atoms, record.sid, calculation="relax", metadata=metadata)
+                written.append(str(job_dir))
+            if "vasp" in codes:
+                vasp_dir = write_vasp_job(record.atoms, jobs_dir.parent / "vasp_jobs" / record.sid,
+                                          builder.configuration(record.atoms, record.sid, "relax"),
+                                          metadata=metadata, slurm=self.slurm)
+                written.append(str(vasp_dir))
+                if "qe" not in codes:
+                    job_dir = vasp_dir
             settings[job_dir.name] = {"kpts": [1, 1, 1], "nspin": 1, "box_A": round(float(record.atoms.cell[0, 0]), 2)}
         result = {"written": written, "human_approved": True,
                   "common": {"calculation": "relax", "vdw_corr": self.qe_builder.vdw_corr,
@@ -332,7 +414,25 @@ class Toolbox:
                 missing.update(meta["missing_pseudopotentials"])
         if missing:
             result["missing_pseudopotentials"] = missing
+        result["codes"] = codes
+        self._write_report()
         return result
+
+    def _tool_import_dft_results(self, final_frames_only: bool = False) -> dict:
+        from .dft_results import import_dft_results
+
+        out = import_dft_results(self.session, all_frames=not final_frames_only)
+        self._write_report()
+        return out
+
+    def _write_report(self) -> None:
+        """Refresh report.md and ranking.png in the run folder (never fails the tool call)."""
+        from .report import write_report
+
+        try:
+            write_report(self.session)
+        except Exception as exc:  # a report problem must not break the workflow
+            self.session.log("report_failed", {"error": f"{type(exc).__name__}: {exc}"})
 
     def _spin_states_for(self, atoms) -> list[tuple[str | None, float | None]]:
         """(label, tot_magnetization) pairs: every configured spin state for a structure with Ni, else one job."""
@@ -363,8 +463,14 @@ class Toolbox:
             if key in existing:
                 ref = existing[key]
             else:
-                atoms = record.atoms.copy()
-                del atoms[sorted(int(i) for i in ads)]
+                mace_bare = next((r for r in self.session.records.values()
+                                  if r.kind == "mace_relaxed_bare" and r.parent == record.sid), None)
+                if mace_bare is not None:  # start DFT from the MACE-relaxed bare site
+                    atoms = mace_bare.atoms.copy()
+                    atoms.calc = None
+                else:
+                    atoms = record.atoms.copy()
+                    del atoms[sorted(int(i) for i in ads)]
                 info = {k: v for k, v in record.info.items()
                         if k not in ("adsorbate_indices", "adsorbate", "binding_mode", "metal_C_distances_A",
                                      "closest_framework_contact_A", "open_space_clearance_A")}
